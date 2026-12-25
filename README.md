@@ -60,3 +60,5 @@ An optional [Lumen bridge module](lumen) (`meguviz-drawable-lumen`, API 27) is a
 - [AI Integration & Migration Skill](.agents/skills/meguviz-drawable/SKILL.md) — engineering assessment, module selection, API reference and migration guide.
 - [Quickstart](docs/engineering/QUICKSTART.md) · [Bridges](docs/engineering/BRIDGES.md) · [FlightCache](docs/engineering/FLIGHT_CACHE.md) · [Android example](android/src/androidTest/java/io/github/jichuo1/meguviz/drawable/android/samples/AndroidQuickStartSample.java) · [Recipe examples](core/src/test/java/io/github/jichuo1/meguviz/drawable/samples/QuickStartSample.java)
 - Released under the [AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE) (`LicenseRef-AGPLNC-3.0-Strict`).
+
+- Alternatively available under the optional [Apache 2.0-NC License](LICENSE-APACHENC) (`LicenseRef-Apache-2.0-NC`). Combined SPDX: `LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC`.
