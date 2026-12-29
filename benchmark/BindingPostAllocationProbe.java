@@ -21,7 +21,6 @@ import io.github.jichuo1.meguviz.drawable.binding.SlotBinding;
 import io.github.jichuo1.meguviz.drawable.meguviz.android.MeguvizBinding;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Host-only allocation probe for the MeguvizAndroid bridge's per-request path, using the real

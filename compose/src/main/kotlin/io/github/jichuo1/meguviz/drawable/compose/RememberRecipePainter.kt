@@ -28,6 +28,8 @@ public fun rememberRecipePainter(
 ): Painter {
     val density = LocalDensity.current.density
     val painter = remember(recipe, density, mirrorInRtl) { RecipePainter(recipe, density, mirrorInRtl, state) }
-    SideEffect { painter.state = state }
+    if (painter.state != state) {
+        SideEffect { painter.state = state }
+    }
     return painter
 }

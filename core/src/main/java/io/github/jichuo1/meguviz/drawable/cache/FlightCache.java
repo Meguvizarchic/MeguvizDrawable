@@ -14,17 +14,21 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A bounded cache of expensive, pure results with single-flight production, meant to be shared by
  * many owners (for example every scene that needs the same background tile).
  *
  * <p><b>Lookup is never a computation.</b> {@link #peek} and the hit path of {@link #request} only
- * read memory and allocate nothing beyond the returned {@link Ticket}, so a draw path can use them
+ * read memory without acquiring the write lock and allocate nothing, so a draw path can use them
  * on the owner thread; a miss is turned into work for the supplied {@link Executor} instead of being
  * done inline. {@link #computeNow} exists for the one case
  * that must be exact and synchronous (an export), and it deliberately never waits for the executor.</p>
@@ -157,7 +161,8 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     + ", produced=" + produced + ", failures=" + failures + ", evictions=" + evictions
                     + ", rejectedCapacity=" + rejectedCapacity + ", abandonedDropped=" + abandonedDropped
                     + ", cancelledSubscribers=" + cancelledSubscribers + ", delivered=" + delivered
-                    + ", droppedStale=" + droppedStale + ", version=" + version + ", entries=" + entries
+                    + ", droppedStale=" + droppedStale + ", listenerFailures=" + listenerFailures
+                    + ", version=" + version + ", entries=" + entries
                     + ", weight=" + weight + ", flights=" + flights + '}';
         }
     }
@@ -171,6 +176,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         private final OwnerPoster owner;
         private int maxEntries = 64;
         private long maxWeight = Long.MAX_VALUE;
+        private boolean maxWeightSet;
         private int maxFlights = 16;
         private Weigher<V> weigher;
         private EvictionListener<K, V> listener;
@@ -192,6 +198,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         public Builder<K, V> maxWeight(long value) {
             if (value < 1) throw new IllegalArgumentException("maxWeight must be positive");
             maxWeight = value;
+            maxWeightSet = true;
             return this;
         }
 
@@ -219,7 +226,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         }
 
         public FlightCache<K, V> build() {
-            if (maxWeight != Long.MAX_VALUE && weigher == null) {
+            if (maxWeightSet && weigher == null) {
                 throw new IllegalStateException("maxWeight requires a weigher");
             }
             return new FlightCache<K, V>(this);
@@ -228,28 +235,89 @@ public final class FlightCache<K, V> implements AutoCloseable {
 
     private enum FlightState { QUEUED, RUNNING, DONE }
 
-    private static final class Cached<V> {
+    private static final class CacheEntry<K, V> {
+        final K key;
         final V value;
         final long weight;
-        Cached(V value, long weight) {
+        final Ticket<V> readyTicket;
+        volatile long lastAccess;
+        volatile int pending;
+        CacheEntry<K, V> pendingNext;
+        // LRU doubly-linked list and residency flag, guarded by lock.
+        CacheEntry<K, V> prev;
+        CacheEntry<K, V> next;
+        boolean resident;
+
+        CacheEntry(K key, V value, long weight, long accessSeq) {
+            this.key = key;
             this.value = value;
             this.weight = weight;
+            this.readyTicket = new Ticket<V>(Status.READY, value, null, null);
+            this.lastAccess = accessSeq;
+            this.resident = true;
         }
     }
 
-    private static final class Flight<K, V> {
+    @SuppressWarnings("rawtypes")
+    private static final AtomicIntegerFieldUpdater<CacheEntry> PENDING_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(CacheEntry.class, "pending");
+
+    private static final class Flight<K, V> implements Cancellation {
         final K key;
+        // Reference to owning cache for Cancellation.isCancelled(); cleared once terminal.
+        volatile FlightCache<K, V> ownerCache;
         // Cleared under the lock once the flight reaches a terminal state, so a ticket that outlives
         // the flight cannot keep the producer (and whatever it captures) alive. Read under the lock
         // into a local before the producer runs, because close() may clear it while produce() runs.
         Producer<K, V> producer;
-        final List<Sub<K, V>> subscribers = new ArrayList<Sub<K, V>>(1);
+        // Intrusive doubly-linked subscriber list (FIFO order, O(1) cancel, zero ArrayList allocation).
+        Sub<K, V> subHead;
+        Sub<K, V> subTail;
+        int subCount;
         FlightState state = FlightState.QUEUED;
+        boolean detached;
         volatile boolean cancelled;
         volatile Runnable task;
-        Flight(K key, Producer<K, V> producer) {
+
+        Flight(FlightCache<K, V> ownerCache, K key, Producer<K, V> producer) {
+            this.ownerCache = ownerCache;
             this.key = key;
             this.producer = producer;
+        }
+
+        @Override public boolean isCancelled() {
+            if (cancelled) return true;
+            FlightCache<K, V> c = ownerCache;
+            return c != null && c.closed;
+        }
+
+        void addSubscriber(Sub<K, V> sub) {
+            sub.flight = this;
+            sub.linked = true;
+            sub.prev = subTail;
+            sub.next = null;
+            if (subTail == null) {
+                subHead = sub;
+            } else {
+                subTail.next = sub;
+            }
+            subTail = sub;
+            subCount++;
+        }
+
+        boolean removeSubscriber(Sub<K, V> sub) {
+            if (!sub.linked) return false;
+            sub.linked = false;
+            Sub<K, V> p = sub.prev;
+            Sub<K, V> n = sub.next;
+            if (p != null) p.next = n;
+            else subHead = n;
+            if (n != null) n.prev = p;
+            else subTail = p;
+            sub.prev = null;
+            sub.next = null;
+            subCount--;
+            return true;
         }
     }
 
@@ -259,14 +327,26 @@ public final class FlightCache<K, V> implements AutoCloseable {
         // the cache lock (deliver reads it under the lock, cancel/close/release write it under it).
         Subscriber<V> subscriber;
         Flight<K, V> flight;
+        Sub<K, V> prev;
+        Sub<K, V> next;
+        boolean linked;
         volatile boolean cancelled;
         boolean delivered;
+
         Sub(Subscriber<V> subscriber) { this.subscriber = subscriber; }
     }
 
     private static final Cancellation NEVER = new Cancellation() {
         @Override public boolean isCancelled() { return false; }
     };
+
+    private static final Ticket<Object> REJECTED_CAPACITY_TICKET =
+            new Ticket<Object>(Status.REJECTED_CAPACITY, null, null, null);
+    private static final Ticket<Object> REJECTED_CLOSED_TICKET =
+            new Ticket<Object>(Status.REJECTED_CLOSED, null, null, null);
+
+    private static final int HIT_STRIPES = 8;
+    private static final int HIT_STRIDE = 8;
 
     private static final int HITS = 0, MISSES = 1, JOINS = 2, STARTED = 3, PRODUCED = 4, FAILURES = 5, EVICTIONS = 6,
             REJECTED = 7, ABANDONED = 8, CANCELLED = 9, DELIVERED = 10, STALE = 11, LISTENER_FAILURES = 12, COUNTERS = 13;
@@ -276,22 +356,42 @@ public final class FlightCache<K, V> implements AutoCloseable {
     private final OwnerPoster owner;
     private final int maxEntries;
     private final long maxWeight;
+    private final boolean maxWeightBounded;
     private final int maxFlights;
     private final Weigher<V> weigher;
     private final EvictionListener<K, V> listener;
     private final boolean abandonRunning;
-    private final LinkedHashMap<K, Cached<V>> cache = new LinkedHashMap<K, Cached<V>>(16, 0.75f, true);
+
+    // Lock-free read map (only API 1 get/put/remove/clear are used for Android minSdk 21 safety).
+    private final ConcurrentHashMap<K, CacheEntry<K, V>> map = new ConcurrentHashMap<K, CacheEntry<K, V>>();
+    // Intrusive LRU list guarded by lock; lruTail is volatile for lock-free MRU fast-path skip.
+    private CacheEntry<K, V> lruHead;
+    private volatile CacheEntry<K, V> lruTail;
+    private int entryCount;
+    // Lock-free pending LRU touch stack + monotonic access sequence (API 1 Atomic primitives).
+    private final AtomicReference<CacheEntry<K, V>> pendingHead = new AtomicReference<CacheEntry<K, V>>();
+    private final AtomicLong accessClock = new AtomicLong();
+    // Reusable scratch arrays under lock for sorting drained touches by accessClock (zero steady-state alloc).
+    @SuppressWarnings("unchecked")
+    private CacheEntry<K, V>[] drainScratch = (CacheEntry<K, V>[]) new CacheEntry<?, ?>[16];
+    private long[] drainAccess = new long[16];
+
+    // Active flights map (field name preserved for reflective contract tests).
     private final Map<K, Flight<K, V>> flights = new LinkedHashMap<K, Flight<K, V>>();
-    // Every counter except the three below is only ever written while holding {@code lock}, so a
-    // plain long under the lock is enough; an atomic read-modify-write there was a second, redundant
-    // synchronization on every hit. stats() reads them under the same lock, as before.
+    // Count of QUEUED flights in {@code flights} that currently have subCount == 0 (guarded by lock).
+    private int abandonedQueued;
+    // Count of cancelled RUNNING flights replaced in {@code flights} that are still executing (guarded by lock).
+    private int detachedRunning;
+
+    // Counters written only under lock (hits uses striped AtomicLongArray for lock-free read scaling).
     private final long[] counts = new long[COUNTERS];
+    private final AtomicLongArray hitStripes = new AtomicLongArray(HIT_STRIPES * HIT_STRIDE);
     // Written outside the lock (delivery on the owner thread, eviction listeners on any thread).
     private final AtomicLong delivered = new AtomicLong();
     private final AtomicLong stale = new AtomicLong();
     private final AtomicLong listenerFailures = new AtomicLong();
     private long weight;
-    private long version;
+    private volatile long version;
     private volatile boolean closed;
 
     private FlightCache(Builder<K, V> builder) {
@@ -299,21 +399,31 @@ public final class FlightCache<K, V> implements AutoCloseable {
         owner = builder.owner;
         maxEntries = builder.maxEntries;
         maxWeight = builder.maxWeight;
+        maxWeightBounded = builder.maxWeightSet;
         maxFlights = builder.maxFlights;
         weigher = builder.weigher;
         listener = builder.listener;
         abandonRunning = builder.abandonRunning;
     }
 
+    @SuppressWarnings("unchecked")
+    private static <V> Ticket<V> rejectedCapacityTicket() {
+        return (Ticket<V>) REJECTED_CAPACITY_TICKET;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> Ticket<V> rejectedClosedTicket() {
+        return (Ticket<V>) REJECTED_CLOSED_TICKET;
+    }
+
     /** The cached value or null. Never computes and never blocks on a producer. */
     public V peek(K key) {
         Objects.requireNonNull(key, "key");
-        synchronized (lock) {
-            Cached<V> hit = cache.get(key);
-            if (hit == null) return null;
-            counts[HITS]++;
-            return hit.value;
-        }
+        if (closed) return null;
+        CacheEntry<K, V> hit = map.get(key);
+        if (hit == null) return null;
+        recordHit(hit);
+        return hit.value;
     }
 
     /**
@@ -331,79 +441,83 @@ public final class FlightCache<K, V> implements AutoCloseable {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(producer, "producer");
         Objects.requireNonNull(subscriber, "subscriber");
-        // The hit and rejection paths own nothing. A join does allocate its subscriber record,
-        // because it is registered on the flight; the unqueue list exists only when a flight is
-        // actually started or an abandoned one is dropped to make room for it.
-        List<Runnable> unqueue = null;
+        if (closed) {
+            return rejectedClosedTicket();
+        }
+        // Lock-free, zero-allocation cache hit fast path.
+        CacheEntry<K, V> fastHit = map.get(key);
+        if (fastHit != null) {
+            recordHit(fastHit);
+            return fastHit.readyTicket;
+        }
+
+        Runnable unqueueTask = null;
         Flight<K, V> start = null;
+        Runnable startTask = null;
         Sub<K, V> sub = null;
-        // The closed-rejection and hit paths only read state under the lock, so their Ticket is
-        // built after it: the hit path allocates nothing but that Ticket. They leave {@code ticket}
-        // null, which is why it is initialized rather than left to definite assignment.
         Ticket<V> ticket = null;
-        Status early = null;
-        V readyValue = null;
         synchronized (lock) {
             if (closed) {
-                early = Status.REJECTED_CLOSED;
+                return rejectedClosedTicket();
+            }
+            CacheEntry<K, V> hit = map.get(key);
+            if (hit != null) {
+                recordHit(hit);
+                return hit.readyTicket;
+            }
+            counts[MISSES]++;
+            Flight<K, V> joined = flights.get(key);
+            if (joined != null && !joined.cancelled) {
+                if (joined.state == FlightState.QUEUED && joined.subCount == 0) {
+                    abandonedQueued--;
+                }
+                sub = new Sub<K, V>(subscriber);
+                joined.addSubscriber(sub);
+                counts[JOINS]++;
+                ticket = new Ticket<V>(Status.JOINED, null, sub, this);
             } else {
-                Cached<V> hit = cache.get(key);
-                if (hit != null) {
-                    counts[HITS]++;
-                    // No subscription, so nothing to cancel and no reason to keep the cache
-                    // reachable from a ticket whose whole lifetime is this return value.
-                    readyValue = hit.value;
-                    early = Status.READY;
+                // A flight told to stop (every subscriber left, abandonRunning) is replaced rather than joined;
+                // it ends on its own, continues counting toward maxFlights until done, and only removes
+                // the map entry if the entry is still itself.
+                int liveFlights = flights.size() + detachedRunning;
+                boolean rejected = false;
+                Flight<K, V> dropped = null;
+                if (liveFlights >= maxFlights) {
+                    dropped = dropOneAbandoned();
+                    rejected = dropped == null;
+                }
+                if (rejected) {
+                    counts[REJECTED]++;
+                    ticket = rejectedCapacityTicket();
                 } else {
-                    counts[MISSES]++;
-                    Flight<K, V> joined = flights.get(key);
-                    if (joined != null && !joined.cancelled) {
-                        sub = new Sub<K, V>(subscriber);
-                        joined.subscribers.add(sub);
-                        sub.flight = joined;
-                        counts[JOINS]++;
-                        return new Ticket<V>(Status.JOINED, null, sub, this);
+                    if (dropped != null) {
+                        unqueueTask = dropped.task;
                     }
-                    // A flight told to stop (every subscriber left, abandonRunning) is replaced rather than joined;
-                    // it ends on its own and only removes the map entry if the entry is still itself.
-                    boolean rejected = false;
-                    Flight<K, V> dropped = null;
-                    if (joined == null && flights.size() >= maxFlights) {
-                        dropped = dropOneAbandoned();
-                        rejected = dropped == null;
+                    if (joined != null && joined.state == FlightState.RUNNING && !joined.detached) {
+                        joined.detached = true;
+                        detachedRunning++;
                     }
-                    if (rejected) {
-                        counts[REJECTED]++;
-                        ticket = new Ticket<V>(Status.REJECTED_CAPACITY, null, null, null);
-                    } else {
-                        if (dropped != null && dropped.task != null) {
-                            unqueue = new ArrayList<Runnable>(1);
-                            unqueue.add(dropped.task);
-                        }
-                        sub = new Sub<K, V>(subscriber);
-                        start = new Flight<K, V>(key, producer);
-                        start.subscribers.add(sub);
-                        sub.flight = start;
-                        flights.put(key, start);
-                        counts[STARTED]++;
-                        ticket = new Ticket<V>(Status.STARTED, null, sub, this);
-                    }
+                    sub = new Sub<K, V>(subscriber);
+                    final Flight<K, V> newFlight = new Flight<K, V>(this, key, producer);
+                    newFlight.addSubscriber(sub);
+                    // Assign task under the lock on the STARTED slow path so concurrent close()/
+                    // computeNow()/dropOneAbandoned() always see the task for queue removal.
+                    startTask = new Runnable() {
+                        @Override public void run() { FlightCache.this.run(newFlight); }
+                    };
+                    newFlight.task = startTask;
+                    start = newFlight;
+                    flights.put(key, newFlight);
+                    counts[STARTED]++;
+                    ticket = new Ticket<V>(Status.STARTED, null, sub, this);
                 }
             }
         }
-        if (early != null) return new Ticket<V>(early, readyValue, null, null);
-        removeFromQueue(unqueue);
+        if (unqueueTask != null) removeOneFromQueue(unqueueTask);
         if (start == null) return ticket;
         final Flight<K, V> flight = start;
-        // The task is assigned outside the lock, so close()/computeNow() can run between the
-        // assignment and the execute call. Keep the reference in a local: the executor must never
-        // see a null task just because another thread cleared flight.task.
-        final Runnable task = new Runnable() {
-            @Override public void run() { FlightCache.this.run(flight); }
-        };
-        flight.task = task;
         try {
-            workers.execute(task);
+            workers.execute(startTask);
         } catch (Throwable thrown) {
             // A custom executor may fail for a reason that is not a capacity refusal (an
             // IllegalStateException, a NullPointerException, ...). The host cannot treat that as a
@@ -411,29 +525,39 @@ public final class FlightCache<K, V> implements AutoCloseable {
             // exception is rethrown: a flight left behind would never run, and every later request
             // for the key would join it and never be called back. Errors are rolled back and
             // rethrown for the same reason.
-            List<Sub<K, V>> others;
+            Sub<K, V> others = null;
             synchronized (lock) {
-                // An executor may run the task synchronously and only then throw; the flight is
-                // then already finished and must not be accounted as a capacity refusal.
+                // An executor may run the task synchronously (or start it asynchronously) and only
+                // then throw; only roll back if this flight is still queued and owned by us.
                 boolean ownsQueuedFlight = flights.get(key) == flight && flight.state == FlightState.QUEUED;
-                if (flights.get(key) == flight) flights.remove(key);
-                flight.state = FlightState.DONE;
-                flight.producer = null;
-                flight.task = null;
                 if (ownsQueuedFlight) {
+                    if (flight.subCount == 0) {
+                        abandonedQueued--;
+                    }
+                    flights.remove(key);
+                    flight.state = FlightState.DONE;
+                    flight.producer = null;
+                    flight.task = null;
+                    flight.ownerCache = null;
                     counts[STARTED]--;
                     counts[REJECTED]++;
+                    flight.removeSubscriber(sub);
+                    sub.subscriber = null;
+                    sub.flight = null;
+                    others = drain(flight);
                 }
-                flight.subscribers.remove(sub);
-                others = ownsQueuedFlight ? drain(flight) : java.util.Collections.<Sub<K, V>>emptyList();
             }
             // Requests that joined in the meantime were promised a callback; they get the failure.
-            deliverAll(others, null, thrown);
+            if (others != null) deliverAll(others, null, thrown);
             if (thrown instanceof Error) throw (Error) thrown;
             if (thrown instanceof RejectedExecutionException) {
-                return new Ticket<V>(Status.REJECTED_CAPACITY, null, null, null);
+                return rejectedCapacityTicket();
             }
             throw (RuntimeException) thrown;
+        }
+        // If close() raced between releasing the lock and workers.execute(), remove from pool queue.
+        if (closed) {
+            removeOneFromQueue(startTask);
         }
         return ticket;
     }
@@ -451,41 +575,86 @@ public final class FlightCache<K, V> implements AutoCloseable {
     public V computeNow(K key, Producer<K, V> producer) throws Exception {
         Objects.requireNonNull(key, "key");
         Objects.requireNonNull(producer, "producer");
-        synchronized (lock) {
-            if (closed) throw new IllegalStateException("cache closed");
-            Cached<V> hit = cache.get(key);
-            if (hit != null) {
-                counts[HITS]++;
-                return hit.value;
-            }
+        if (closed) throw new IllegalStateException("cache closed");
+        CacheEntry<K, V> fastHit = map.get(key);
+        if (fastHit != null) {
+            recordHit(fastHit);
+            return fastHit.value;
         }
         V value = Objects.requireNonNull(producer.produce(key, NEVER), "producer returned null");
         long cost = cost(value);
-        List<Eviction<K, V>> evicted = new ArrayList<Eviction<K, V>>();
-        List<Runnable> unqueue = new ArrayList<Runnable>(1);
-        List<Sub<K, V>> waiting = null;
+        List<Eviction<K, V>> evicted = null;
+        Runnable unqueueTask = null;
+        Sub<K, V> waiting = null;
         V result = value;
         synchronized (lock) {
             if (closed) throw new IllegalStateException("cache closed");
-            Cached<V> existing = cache.get(key);
+            CacheEntry<K, V> existing = map.get(key);
             if (existing != null) {
+                recordHit(existing);
                 result = existing.value;
             } else {
-                publish(key, value, cost, evicted);
+                evicted = publish(key, value, cost);
                 Flight<K, V> queued = flights.get(key);
                 if (queued != null && queued.state == FlightState.QUEUED) {
+                    if (queued.subCount == 0) {
+                        abandonedQueued--;
+                    }
                     flights.remove(key);
                     queued.state = FlightState.DONE;
-                    if (queued.task != null) unqueue.add(queued.task);
+                    unqueueTask = queued.task;
                     queued.producer = null;
+                    queued.ownerCache = null;
                     waiting = drain(queued);
                 }
             }
         }
-        removeFromQueue(unqueue);
+        if (unqueueTask != null) removeOneFromQueue(unqueueTask);
         notifyEvicted(evicted);
         if (waiting != null) deliverAll(waiting, result, null);
         return result;
+    }
+
+    /**
+     * Evicts all cached entries with {@link EvictionReason#CAPACITY} without closing the cache or
+     * cancelling in-flight work. Safe to call in response to memory pressure.
+     */
+    public void clear() {
+        trimToWeight(0L);
+    }
+
+    /**
+     * Evicts least-recently-used cached entries until the total cached weight is at most
+     * {@code maxWeight} (0 clears all cached entries, including zero-weight entries), notifying the
+     * eviction listener outside the lock with {@link EvictionReason#CAPACITY}. Does not close the
+     * cache or cancel in-flight work.
+     *
+     * @return total weight evicted
+     */
+    public long trimToWeight(long maxWeight) {
+        if (maxWeight < 0) throw new IllegalArgumentException("maxWeight must be nonnegative");
+        List<Eviction<K, V>> evicted = null;
+        long reclaimed = 0L;
+        synchronized (lock) {
+            if (closed || lruHead == null) return 0L;
+            drainPendingTouches();
+            while (lruHead != null && (maxWeight == 0L || weight > maxWeight)) {
+                CacheEntry<K, V> victim = lruHead;
+                unlinkLru(victim);
+                victim.resident = false;
+                map.remove(victim.key, victim);
+                entryCount--;
+                weight -= victim.weight;
+                reclaimed += victim.weight;
+                counts[EVICTIONS]++;
+                if (listener != null) {
+                    if (evicted == null) evicted = new ArrayList<Eviction<K, V>>();
+                    evicted.add(new Eviction<K, V>(victim.key, victim.value, EvictionReason.CAPACITY));
+                }
+            }
+        }
+        notifyEvicted(evicted);
+        return reclaimed;
     }
 
     /**
@@ -496,19 +665,18 @@ public final class FlightCache<K, V> implements AutoCloseable {
      * {@link Subscriber#onReady} rather than polling this value.
      */
     public long version() {
-        synchronized (lock) {
-            return version;
-        }
+        return version;
     }
 
     public Stats stats() {
         synchronized (lock) {
             long[] values = new long[COUNTERS];
             System.arraycopy(counts, 0, values, 0, COUNTERS);
+            values[HITS] = sumHits();
             values[DELIVERED] = delivered.get();
             values[STALE] = stale.get();
             values[LISTENER_FAILURES] = listenerFailures.get();
-            return new Stats(values, version, cache.size(), weight, flights.size());
+            return new Stats(values, version, entryCount, weight, flights.size() + detachedRunning);
         }
     }
 
@@ -516,34 +684,63 @@ public final class FlightCache<K, V> implements AutoCloseable {
 
     /** Drops everything: no subscriber is called again, queued work never runs, running producers see cancellation. */
     @Override public void close() {
-        List<Eviction<K, V>> evicted = new ArrayList<Eviction<K, V>>();
-        List<Runnable> unqueue = new ArrayList<Runnable>();
+        List<Eviction<K, V>> evicted = null;
+        List<Runnable> unqueue = null;
         synchronized (lock) {
             if (closed) return;
             closed = true;
-            for (Map.Entry<K, Cached<V>> entry : cache.entrySet()) {
-                evicted.add(new Eviction<K, V>(entry.getKey(), entry.getValue().value, EvictionReason.CLOSED));
+            map.clear();
+            CacheEntry<K, V> cursor = lruHead;
+            if (listener != null && entryCount > 0) {
+                evicted = new ArrayList<Eviction<K, V>>(entryCount);
             }
-            cache.clear();
+            while (cursor != null) {
+                CacheEntry<K, V> next = cursor.next;
+                cursor.prev = null;
+                cursor.next = null;
+                cursor.resident = false;
+                if (evicted != null) {
+                    evicted.add(new Eviction<K, V>(cursor.key, cursor.value, EvictionReason.CLOSED));
+                }
+                cursor = next;
+            }
+            lruHead = null;
+            lruTail = null;
+            entryCount = 0;
             weight = 0;
+            clearPendingStack();
             for (Flight<K, V> flight : flights.values()) {
                 flight.cancelled = true;
                 // Collect the task so a queued task can still be removed from a ThreadPoolExecutor
-                // queue below. The field itself is left alone: the task is assigned outside the
-                // lock, and clearing it here could race with request()'s execute call.
-                if (flight.state == FlightState.QUEUED && flight.task != null) unqueue.add(flight.task);
+                // queue below. The field itself is left alone: clearing it here could race with
+                // request()'s execute call.
+                if (flight.state == FlightState.QUEUED && flight.task != null) {
+                    if (unqueue == null) unqueue = new ArrayList<Runnable>();
+                    unqueue.add(flight.task);
+                }
                 flight.producer = null;
-                for (Sub<K, V> sub : flight.subscribers) {
+                Sub<K, V> sub = flight.subHead;
+                while (sub != null) {
+                    Sub<K, V> nextSub = sub.next;
                     sub.cancelled = true;
                     // close() is terminal for every subscriber, including ones a caller still holds
                     // a Ticket for; break the Ticket -> Sub -> Flight -> producer/cache chain.
                     sub.subscriber = null;
                     sub.flight = null;
+                    sub.prev = null;
+                    sub.next = null;
+                    sub.linked = false;
+                    sub = nextSub;
                 }
-                flight.subscribers.clear();
+                flight.subHead = null;
+                flight.subTail = null;
+                flight.subCount = 0;
             }
             flights.clear();
+            abandonedQueued = 0;
         }
+        // Drop any touch pushed concurrently right as closed became true.
+        clearPendingStack();
         removeFromQueue(unqueue);
         notifyEvicted(evicted);
     }
@@ -555,13 +752,18 @@ public final class FlightCache<K, V> implements AutoCloseable {
                 // Superseded (computeNow) or re-entered: nothing is going to consume it.
                 flight.producer = null;
                 flight.task = null;
+                flight.ownerCache = null;
                 return;
             }
-            if (closed || flight.subscribers.isEmpty()) {
+            if (closed || flight.subCount == 0) {
+                if (flight.subCount == 0 && flights.get(flight.key) == flight) {
+                    abandonedQueued--;
+                }
                 if (flights.get(flight.key) == flight) flights.remove(flight.key);
                 flight.state = FlightState.DONE;
                 flight.producer = null;
                 flight.task = null;
+                flight.ownerCache = null;
                 if (!closed) counts[ABANDONED]++;
                 return;
             }
@@ -574,19 +776,22 @@ public final class FlightCache<K, V> implements AutoCloseable {
         long cost = 0;
         Throwable failure = null;
         try {
-            value = Objects.requireNonNull(producer.produce(flight.key, new Cancellation() {
-                @Override public boolean isCancelled() { return closed || flight.cancelled; }
-            }), "producer returned null");
+            value = Objects.requireNonNull(producer.produce(flight.key, flight), "producer returned null");
             cost = cost(value);
         } catch (Throwable thrown) {
             failure = thrown;
         }
-        List<Eviction<K, V>> evicted = new ArrayList<Eviction<K, V>>();
-        List<Sub<K, V>> targets;
+        List<Eviction<K, V>> evicted = null;
+        Sub<K, V> targets;
         synchronized (lock) {
             flight.state = FlightState.DONE;
             flight.producer = null;
             flight.task = null;
+            flight.ownerCache = null;
+            if (flight.detached) {
+                flight.detached = false;
+                detachedRunning--;
+            }
             if (flights.get(flight.key) == flight) flights.remove(flight.key);
             if (failure != null) {
                 counts[FAILURES]++;
@@ -594,50 +799,255 @@ public final class FlightCache<K, V> implements AutoCloseable {
                 // A running flight may have been overtaken by computeNow for the same key.
                 // Deliver the value that actually became cached, so every subscriber observes
                 // the same reference and no REPLACED eviction is emitted for a superseded result.
-                value = publish(flight.key, value, cost, evicted);
+                CacheEntry<K, V> existing = map.get(flight.key);
+                if (existing != null) {
+                    value = existing.value;
+                } else {
+                    evicted = publish(flight.key, value, cost);
+                }
             }
             targets = drain(flight);
         }
         notifyEvicted(evicted);
-        deliverAll(targets, value, failure);
+        if (targets != null) deliverAll(targets, value, failure);
         if (failure instanceof Error) throw (Error) failure;
     }
 
     /**
-     * Caller holds the lock. Returns the value that is actually observable for {@code key}.
+     * Caller holds the lock and verified {@code key} is not currently cached. Publishes
+     * {@code value} if it fits within {@link #maxWeight}, pre-evicting LRU entries using
+     * overflow-safe subtraction before insertion.
      *
      * Two rules keep the cache's observable state honest:
      * (1) A value heavier than the whole budget is delivered to its callers but never cached.
-     *     Caching it would immediately evict it again, which used to notify the eviction listener
-     *     that a value was reclaimed before that value had even been delivered.
-     * (2) Publishing a key that is already cached is idempotent: superseded concurrent work must
-     *     not replace the cached reference, emit a REPLACED eviction, or bump {@link #version()}.
-     *     This matches {@link #computeNow}, which already returned the existing value in that case.
-     *
-     * Ownership boundary: in case (2) the superseded producer's value is neither cached nor
-     * delivered, and no eviction listener is notified for it. If such a value owns native or pooled
-     * resources, the producer must release them before returning (or when its
-     * {@link Cancellation} is signalled); the cache cannot report a value it never adopted. A
-     * dedicated "superseded" notification would require a new public enum constant and ABI dump,
-     * and is deliberately deferred rather than smuggled into {@link EvictionReason#REPLACED}.
+     * (2) Publishing a key that is already cached is idempotent (checked by caller / here).
      */
-    private V publish(K key, V value, long cost, List<Eviction<K, V>> evicted) {
-        Cached<V> existing = cache.get(key);
-        if (existing != null) return existing.value;
-        if (maxWeight != Long.MAX_VALUE && cost > maxWeight) return value;
-        cache.put(key, new Cached<V>(value, cost));
+    private List<Eviction<K, V>> publish(K key, V value, long cost) {
+        if (maxWeightBounded && cost > maxWeight) return null;
+        if (pendingHead.get() != null) {
+            drainPendingTouches();
+        }
+        List<Eviction<K, V>> evicted = null;
+        // Pre-evict before inserting so total weight never overflows signed long (even when only
+        // a weigher is configured with default maxWeight == Long.MAX_VALUE) and map stays bounded.
+        while (lruHead != null && (entryCount >= maxEntries || weight > maxWeight - cost)) {
+            CacheEntry<K, V> victim = lruHead;
+            unlinkLru(victim);
+            victim.resident = false;
+            map.remove(victim.key, victim);
+            entryCount--;
+            weight -= victim.weight;
+            counts[EVICTIONS]++;
+            if (listener != null) {
+                if (evicted == null) evicted = new ArrayList<Eviction<K, V>>();
+                evicted.add(new Eviction<K, V>(victim.key, victim.value, EvictionReason.CAPACITY));
+            }
+        }
+        long seq = accessClock.incrementAndGet();
+        CacheEntry<K, V> entry = new CacheEntry<K, V>(key, value, cost, seq);
+        appendTail(entry);
+        entryCount++;
         weight += cost;
         version++;
         counts[PRODUCED]++;
-        Iterator<Map.Entry<K, Cached<V>>> eldest = cache.entrySet().iterator();
-        while (eldest.hasNext() && (cache.size() > maxEntries || weight > maxWeight)) {
-            Map.Entry<K, Cached<V>> entry = eldest.next();
-            eldest.remove();
-            weight -= entry.getValue().weight;
-            counts[EVICTIONS]++;
-            evicted.add(new Eviction<K, V>(entry.getKey(), entry.getValue().value, EvictionReason.CAPACITY));
+        map.put(key, entry);
+        return evicted;
+    }
+
+    private void recordHit(CacheEntry<K, V> entry) {
+        int stripe = ((int) Thread.currentThread().getId() & (HIT_STRIPES - 1)) * HIT_STRIDE;
+        hitStripes.getAndIncrement(stripe);
+        // Fast skip: if entry is already MRU and no other touches are pending, LRU order is unchanged.
+        if (entry == lruTail && pendingHead.get() == null) {
+            return;
         }
-        return value;
+        // Strict Dekker protocol with drainPendingTouches():
+        // Reader writes volatile lastAccess THEN reads volatile pending;
+        // Drainer clears pendingNext, writes volatile pending = 0, THEN reads volatile lastAccess.
+        // Thus either drainer sees the new timestamp or reader sees pending == 0 and re-enqueues.
+        long seq = accessClock.incrementAndGet();
+        entry.lastAccess = seq;
+        if (entry.pending == 0 && PENDING_UPDATER.compareAndSet(entry, 0, 1)) {
+            CacheEntry<K, V> head;
+            do {
+                head = pendingHead.get();
+                entry.pendingNext = head;
+            } while (!pendingHead.compareAndSet(head, entry));
+            if (closed) {
+                clearPendingStack();
+            }
+        }
+    }
+
+    private long sumHits() {
+        long total = 0L;
+        for (int i = 0; i < HIT_STRIPES; i++) {
+            total += hitStripes.get(i * HIT_STRIDE);
+        }
+        return total;
+    }
+
+    /** Caller holds lock. Drains pending lock-free LRU touches and replays them in accessClock order. */
+    @SuppressWarnings("unchecked")
+    private void drainPendingTouches() {
+        CacheEntry<K, V> stack = pendingHead.getAndSet(null);
+        if (stack == null) return;
+        // Fast single-node path: zero array touch.
+        CacheEntry<K, V> firstNext = stack.pendingNext;
+        if (firstNext == null) {
+            stack.pending = 0;
+            if (stack.resident) {
+                moveToTail(stack);
+            }
+            return;
+        }
+        CacheEntry<K, V>[] scratch = drainScratch;
+        long[] access = drainAccess;
+        int n = 0;
+        CacheEntry<K, V> remaining = stack;
+        try {
+            while (remaining != null) {
+                CacheEntry<K, V> node = remaining;
+                remaining = node.pendingNext;
+                node.pendingNext = null;
+                // Dekker partner to recordHit(): write pending = 0 BEFORE reading lastAccess.
+                node.pending = 0;
+                long ts = node.lastAccess;
+                if (node.resident) {
+                    if (n == scratch.length) {
+                        int newCap = scratch.length << 1;
+                        CacheEntry<K, V>[] grown = (CacheEntry<K, V>[]) new CacheEntry<?, ?>[newCap];
+                        long[] grownAccess = new long[newCap];
+                        System.arraycopy(scratch, 0, grown, 0, n);
+                        System.arraycopy(access, 0, grownAccess, 0, n);
+                        scratch = grown;
+                        access = grownAccess;
+                        drainScratch = grown;
+                        drainAccess = grownAccess;
+                    }
+                    scratch[n] = node;
+                    access[n] = ts;
+                    n++;
+                }
+            }
+        } catch (Throwable failure) {
+            for (int i = 0; i < n; i++) {
+                scratch[i] = null;
+            }
+            while (remaining != null) {
+                CacheEntry<K, V> rest = remaining;
+                remaining = rest.pendingNext;
+                rest.pendingNext = null;
+                rest.pending = 0;
+            }
+            if (failure instanceof Error) throw (Error) failure;
+            throw (RuntimeException) failure;
+        }
+        if (n == 0) return;
+        if (n == 1) {
+            moveToTail(scratch[0]);
+            scratch[0] = null;
+            return;
+        }
+        // Sort touched entries by ascending snapshot timestamp so the most recently accessed becomes lruTail.
+        sortByAccess(scratch, access, n);
+        for (int i = 0; i < n; i++) {
+            CacheEntry<K, V> entry = scratch[i];
+            scratch[i] = null;
+            moveToTail(entry);
+        }
+    }
+
+    private static <K, V> void sortByAccess(CacheEntry<K, V>[] a, long[] ts, int n) {
+        if (n <= 24) {
+            for (int i = 1; i < n; i++) {
+                CacheEntry<K, V> key = a[i];
+                long keyAccess = ts[i];
+                int j = i - 1;
+                while (j >= 0 && ts[j] > keyAccess) {
+                    a[j + 1] = a[j];
+                    ts[j + 1] = ts[j];
+                    j--;
+                }
+                a[j + 1] = key;
+                ts[j + 1] = keyAccess;
+            }
+            return;
+        }
+        // Heap sort for larger batches: O(n log n) worst-case, zero allocation, in-place.
+        for (int i = (n >>> 1) - 1; i >= 0; i--) {
+            siftDown(a, ts, i, n);
+        }
+        for (int end = n - 1; end > 0; end--) {
+            CacheEntry<K, V> tmp = a[0];
+            long tmpTs = ts[0];
+            a[0] = a[end];
+            ts[0] = ts[end];
+            a[end] = tmp;
+            ts[end] = tmpTs;
+            siftDown(a, ts, 0, end);
+        }
+    }
+
+    private static <K, V> void siftDown(CacheEntry<K, V>[] a, long[] ts, int i, int n) {
+        CacheEntry<K, V> item = a[i];
+        long itemAccess = ts[i];
+        int half = n >>> 1;
+        while (i < half) {
+            int child = (i << 1) + 1;
+            int right = child + 1;
+            if (right < n && ts[right] > ts[child]) {
+                child = right;
+            }
+            if (itemAccess >= ts[child]) break;
+            a[i] = a[child];
+            ts[i] = ts[child];
+            i = child;
+        }
+        a[i] = item;
+        ts[i] = itemAccess;
+    }
+
+    private void clearPendingStack() {
+        CacheEntry<K, V> node = pendingHead.getAndSet(null);
+        while (node != null) {
+            CacheEntry<K, V> next = node.pendingNext;
+            node.pendingNext = null;
+            node.pending = 0;
+            node = next;
+        }
+    }
+
+    /** Caller holds lock. */
+    private void appendTail(CacheEntry<K, V> entry) {
+        CacheEntry<K, V> tail = lruTail;
+        entry.prev = tail;
+        entry.next = null;
+        if (tail == null) {
+            lruHead = entry;
+        } else {
+            tail.next = entry;
+        }
+        lruTail = entry;
+    }
+
+    /** Caller holds lock. */
+    private void unlinkLru(CacheEntry<K, V> entry) {
+        CacheEntry<K, V> p = entry.prev;
+        CacheEntry<K, V> n = entry.next;
+        if (p != null) p.next = n;
+        else lruHead = n;
+        if (n != null) n.prev = p;
+        else lruTail = p;
+        entry.prev = null;
+        entry.next = null;
+    }
+
+    /** Caller holds lock. */
+    private void moveToTail(CacheEntry<K, V> entry) {
+        if (entry == lruTail) return;
+        unlinkLru(entry);
+        appendTail(entry);
     }
 
     /**
@@ -645,12 +1055,15 @@ public final class FlightCache<K, V> implements AutoCloseable {
      * the caller can take its task out of a thread pool queue, or null when there is none.
      */
     private Flight<K, V> dropOneAbandoned() {
+        if (abandonedQueued == 0) return null;
         for (Iterator<Flight<K, V>> it = flights.values().iterator(); it.hasNext(); ) {
             Flight<K, V> flight = it.next();
-            if (flight.state == FlightState.QUEUED && flight.subscribers.isEmpty()) {
+            if (flight.state == FlightState.QUEUED && flight.subCount == 0) {
                 it.remove();
+                abandonedQueued--;
                 flight.state = FlightState.DONE;
                 flight.producer = null;
+                flight.ownerCache = null;
                 counts[ABANDONED]++;
                 return flight;
             }
@@ -658,12 +1071,31 @@ public final class FlightCache<K, V> implements AutoCloseable {
         return null;
     }
 
-    /** Caller holds the lock. Hands out the subscribers that still want the result. */
-    private List<Sub<K, V>> drain(Flight<K, V> flight) {
-        List<Sub<K, V>> targets = new ArrayList<Sub<K, V>>(flight.subscribers.size());
-        for (Sub<K, V> sub : flight.subscribers) if (!sub.cancelled) targets.add(sub);
-        flight.subscribers.clear();
-        return targets;
+    /** Caller holds the lock. Detaches the non-cancelled subscriber chain (O(1) head detach, zero list allocation). */
+    private Sub<K, V> drain(Flight<K, V> flight) {
+        Sub<K, V> head = flight.subHead;
+        flight.subHead = null;
+        flight.subTail = null;
+        flight.subCount = 0;
+        Sub<K, V> outHead = null;
+        Sub<K, V> outTail = null;
+        Sub<K, V> cur = head;
+        while (cur != null) {
+            Sub<K, V> next = cur.next;
+            cur.prev = null;
+            cur.next = null;
+            cur.linked = false;
+            if (!cur.cancelled) {
+                if (outTail == null) {
+                    outHead = cur;
+                } else {
+                    outTail.next = cur;
+                }
+                outTail = cur;
+            }
+            cur = next;
+        }
+        return outHead;
     }
 
     private boolean cancel(Sub<?, V> untyped) {
@@ -674,9 +1106,12 @@ public final class FlightCache<K, V> implements AutoCloseable {
             sub.cancelled = true;
             counts[CANCELLED]++;
             Flight<K, V> flight = sub.flight;
-            if (flight != null && flight.subscribers.remove(sub) && flight.subscribers.isEmpty()
-                    && flight.state == FlightState.RUNNING && abandonRunning) {
-                flight.cancelled = true;
+            if (flight != null && flight.removeSubscriber(sub) && flight.subCount == 0) {
+                if (flight.state == FlightState.QUEUED) {
+                    abandonedQueued++;
+                } else if (flight.state == FlightState.RUNNING && abandonRunning) {
+                    flight.cancelled = true;
+                }
             }
             // Cancelled means terminal: a retained Ticket must not keep the callback or the flight
             // (and through it the producer and the cache) alive.
@@ -686,8 +1121,12 @@ public final class FlightCache<K, V> implements AutoCloseable {
         }
     }
 
-    private void deliverAll(List<Sub<K, V>> targets, final V value, final Throwable failure) {
-        for (final Sub<K, V> sub : targets) {
+    private void deliverAll(Sub<K, V> head, final V value, final Throwable failure) {
+        Sub<K, V> cur = head;
+        while (cur != null) {
+            final Sub<K, V> sub = cur;
+            cur = cur.next;
+            sub.next = null;
             boolean accepted;
             try {
                 accepted = owner.post(new Runnable() {
@@ -720,25 +1159,24 @@ public final class FlightCache<K, V> implements AutoCloseable {
             // keeps the documented "no subscriber is called after close" promise.
             if (sub.cancelled || closed) {
                 stale.incrementAndGet();
-                release(sub);
+                sub.subscriber = null;
+                sub.flight = null;
                 return;
             }
+            // Once delivered == true, cancel() immediately returns false and never reads subscriber
+            // or flight again, so clearing outbound references here avoids a second lock in finally.
             sub.delivered = true;
             target = sub.subscriber;
+            sub.subscriber = null;
+            sub.flight = null;
         }
-        try {
-            if (target == null || !target.isCurrent()) {
-                stale.incrementAndGet();
-                return;
-            }
-            delivered.incrementAndGet();
-            if (failure == null) target.onReady(value);
-            else target.onFailed(failure);
-        } finally {
-            // Terminal in every path above, including a subscriber that throws: the ticket must not
-            // keep the callback or the flight alive after the callback returned.
-            release(sub);
+        if (target == null || !target.isCurrent()) {
+            stale.incrementAndGet();
+            return;
         }
+        delivered.incrementAndGet();
+        if (failure == null) target.onReady(value);
+        else target.onFailed(failure);
     }
 
     private long cost(V value) {
@@ -748,15 +1186,22 @@ public final class FlightCache<K, V> implements AutoCloseable {
         return cost;
     }
 
+    private void removeOneFromQueue(Runnable task) {
+        if (task != null && workers instanceof ThreadPoolExecutor) {
+            ((ThreadPoolExecutor) workers).remove(task);
+        }
+    }
+
     private void removeFromQueue(List<Runnable> tasks) {
         if (tasks == null || tasks.isEmpty() || !(workers instanceof ThreadPoolExecutor)) return;
         ThreadPoolExecutor pool = (ThreadPoolExecutor) workers;
-        for (Runnable task : tasks) pool.remove(task);
+        for (int i = 0; i < tasks.size(); i++) pool.remove(tasks.get(i));
     }
 
     private void notifyEvicted(List<Eviction<K, V>> evicted) {
-        if (listener == null) return;
-        for (Eviction<K, V> eviction : evicted) {
+        if (listener == null || evicted == null) return;
+        for (int i = 0; i < evicted.size(); i++) {
+            Eviction<K, V> eviction = evicted.get(i);
             try {
                 listener.onEvicted(eviction.key, eviction.value, eviction.reason);
             } catch (Throwable failure) {

@@ -153,17 +153,6 @@ public final class StateMatcherProbe {
         return checksum;
     }
 
-    private static long medianPrep(Fixture fixture) {
-        long[] samples = new long[500];
-        for (int i = 0; i < samples.length; i++) {
-            long start = System.nanoTime();
-            PreparedMatcher prepared = StateMatcher.prepare(fixture.rules);
-            samples[i] = System.nanoTime() - start;
-            sink ^= prepared.matchIndex(fixture.states[i & 7]);
-        }
-        return median(samples);
-    }
-
     private static long directLoop(StateColorList rules, int[][] states, int mask, int ops) {
         long sum = 0;
         long start = System.nanoTime();

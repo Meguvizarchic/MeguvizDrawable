@@ -41,12 +41,6 @@ public final class StateMatcherCache {
     /** Distinct-ID counts above this need an explicit weight budget to be cached. */
     private static final int ALWAYS_CACHE_MAX_IDS = 8;
 
-    /** Distinct IDs the matcher can ever compile into a table (mirrors {@code MAX_TABLE_IDS}). */
-    private static final int MAX_TABLE_IDS = 16;
-
-    /** Distinct IDs the scan can hold plus one sentinel for "over the table bound". */
-    private static final int MAX_DISTINCT_SCAN = MAX_TABLE_IDS + 1;
-
     private static final StateMatcherCache SHARED = new StateMatcherCache(DEFAULT_MAX_WEIGHT);
 
     private final long maxWeight;
@@ -76,32 +70,34 @@ public final class StateMatcherCache {
         }
 
         // Reject before building: a table that would be refused must not pay the preparation cost
-        // (K=16/R=64 extrapolates to a few ms). The distinct-ID scan is O(rules × ids) and stops
-        // at the largest compilable table, so this is cheap.
-        int distinct = distinctIds(rules);
-        if (distinct > MAX_TABLE_IDS) return null; // the matcher itself would fall back
-        if (distinct > ALWAYS_CACHE_MAX_IDS && tableBytes(distinct) > maxWeight / 8) return null;
-
-        StateMatcher.PreparedMatcher built = StateMatcher.prepare(rules);
-        int ids = tableIdCount(built);
-        if (ids < 0) return null; // delegating matcher: no benefit, and it retains the rules
-        long cost = tableBytes(ids) + key.retainedBytes();
+        // (K=16/R=64 extrapolates to a few ms). Reuse the collected IDs directly when building.
+        int count = rules.size();
+        if (count > StateMatcher.MAX_TABLE_RULES) return null;
+        int[] idBuf = new int[StateMatcher.MAX_TABLE_IDS];
+        int distinct = StateMatcher.collectDistinctIds(rules, idBuf, StateMatcher.MAX_TABLE_IDS);
+        if (distinct > StateMatcher.MAX_TABLE_IDS) return null; // the matcher itself would not build a table
+        if (((1L << distinct) * count) > StateMatcher.MAX_PREPARATION_OPERATIONS) return null;
+        long payload = tableBytes(distinct);
         // Admission is decided by the table payload alone: the key bytes are bookkeeping, and
         // including them would reject the largest table by a few dozen bytes.
-        if (ids > ALWAYS_CACHE_MAX_IDS && tableBytes(ids) > maxWeight / 8) return null;
+        if (distinct > ALWAYS_CACHE_MAX_IDS && payload > maxWeight / 8) return null;
+        long cost = payload + key.retainedBytes();
         if (cost > maxWeight) return null; // the entry could never stay resident
+
+        StateMatcher.PreparedMatcher built = StateMatcher.prepareTable(rules, idBuf, distinct);
+        if (built.tableIdCount() < 0) return null;
 
         synchronized (this) {
             Entry existing = cache.get(key);
             if (existing != null) return existing.matcher; // lost the race; keep the winner
-            cache.put(key, new Entry(built, cost));
-            weight += cost;
             Iterator<Map.Entry<Key, Entry>> eldest = cache.entrySet().iterator();
-            while (eldest.hasNext() && weight > maxWeight) {
+            while (eldest.hasNext() && weight > maxWeight - cost) {
                 Map.Entry<Key, Entry> entry = eldest.next();
                 eldest.remove();
                 weight -= entry.getValue().cost;
             }
+            cache.put(key, new Entry(built, cost));
+            weight += cost;
             return built;
         }
     }
@@ -116,11 +112,6 @@ public final class StateMatcherCache {
         weight = 0;
     }
 
-    /** Distinct-ID count of a compiled table, or -1 when the matcher delegates to direct matching. */
-    private static int tableIdCount(StateMatcher.PreparedMatcher matcher) {
-        return matcher.tableIdCount();
-    }
-
     /**
      * Counts distinct condition IDs without building a table, stopping once the count exceeds the
      * largest table the matcher can compile. The scan is O(rules × ids) and lets the admission
@@ -128,25 +119,7 @@ public final class StateMatcherCache {
      * contract test, which pins the count itself (the admission outcome cannot reveal a dead scan).
      */
     static int distinctIds(StateColorList rules) {
-        int count = rules.size();
-        int[] seen = new int[MAX_DISTINCT_SCAN];
-        int distinct = 0;
-        for (int i = 0; i < count; i++) {
-            StateSpec spec = rules.specAt(i);
-            for (int j = 0; j < spec.size(); j++) {
-                int condition = spec.conditionAt(j);
-                if (condition == 0) break;
-                int id = condition > 0 ? condition : -condition;
-                boolean known = false;
-                for (int k = 0; k < distinct; k++) {
-                    if (seen[k] == id) { known = true; break; }
-                }
-                if (known) continue;
-                if (distinct == MAX_DISTINCT_SCAN - 1) return MAX_DISTINCT_SCAN; // over any table
-                seen[distinct++] = id;
-            }
-        }
-        return distinct;
+        return StateMatcher.collectDistinctIds(rules, new int[StateMatcher.MAX_TABLE_IDS], StateMatcher.MAX_TABLE_IDS);
     }
 
     private static long tableBytes(int ids) {

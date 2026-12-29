@@ -25,9 +25,9 @@ public final class ViewLifecycleBinder implements View.OnAttachStateChangeListen
         BindingEnvironment current();
     }
 
-    private final View view;
-    private final BindingScope scope;
-    private final EnvironmentSource source;
+    private View view;
+    private BindingScope scope;
+    private EnvironmentSource source;
     private boolean released;
 
     private ViewLifecycleBinder(View view, BindingScope scope, EnvironmentSource source) {
@@ -45,11 +45,25 @@ public final class ViewLifecycleBinder implements View.OnAttachStateChangeListen
         if (view == null) throw new NullPointerException("view");
         if (scope == null) throw new NullPointerException("scope");
         if (source == null) throw new NullPointerException("source");
-        if (scope.state() == BindingScope.State.CREATED) throw new IllegalStateException("bind the scope first");
+        BindingScope.State state = scope.state();
+        if (state == BindingScope.State.CREATED) throw new IllegalStateException("bind the scope first");
+        if (state == BindingScope.State.CLOSED) throw new IllegalStateException("closed");
+        // Resume before registering so a failing EnvironmentSource leaves neither the View nor
+        // the scope with a half-open binder attached.
+        if (view.isAttachedToWindow() && state == BindingScope.State.SUSPENDED) {
+            scope.resume(source.current());
+        }
         ViewLifecycleBinder binder = new ViewLifecycleBinder(view, scope, source);
         scope.own(binder);
-        view.addOnAttachStateChangeListener(binder);
-        if (view.isAttachedToWindow()) binder.reconnect();
+        try {
+            view.addOnAttachStateChangeListener(binder);
+        } catch (RuntimeException failure) {
+            binder.release();
+            throw failure;
+        } catch (Error failure) {
+            binder.release();
+            throw failure;
+        }
         return binder;
     }
 
@@ -58,16 +72,26 @@ public final class ViewLifecycleBinder implements View.OnAttachStateChangeListen
     }
 
     @Override public void onViewDetachedFromWindow(View ignored) {
-        if (!released) scope.suspend();
+        BindingScope targetScope = scope;
+        if (!released && targetScope != null) targetScope.suspend();
     }
 
     /** Asks the host for an environment only when there is a suspension to end. */
     private void reconnect() {
-        if (scope.state() == BindingScope.State.SUSPENDED) scope.resume(source.current());
+        BindingScope targetScope = scope;
+        EnvironmentSource envSource = source;
+        if (targetScope != null && envSource != null && targetScope.state() == BindingScope.State.SUSPENDED) {
+            targetScope.resume(envSource.current());
+        }
     }
 
     @Override public void release() {
+        if (released) return;
         released = true;
-        view.removeOnAttachStateChangeListener(this);
+        View target = view;
+        view = null;
+        scope = null;
+        source = null;
+        if (target != null) target.removeOnAttachStateChangeListener(this);
     }
 }

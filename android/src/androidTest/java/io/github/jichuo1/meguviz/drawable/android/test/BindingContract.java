@@ -122,6 +122,12 @@ final class BindingContract {
         scope.close();
         check(java.util.Arrays.equals(padding(view), new int[] {10, 11, 12, 13}) && !view.isPaddingRelative(),
                 "absolute padding stays absolute after close");
+        View helperView = paddedView();
+        RecipeDrawable padded = new RecipeDrawable(recipe(4), 1f);
+        ViewSlots.setBackgroundPreservingPadding(helperView, padded);
+        check(helperView.getBackground() == padded && helperView.isPaddingRelative()
+                && java.util.Arrays.equals(padding(helperView), new int[] {10, 11, 12, 13}),
+                "setBackgroundPreservingPadding preserves relative padding");
     }
 
     private void hostReplacement() {
@@ -244,6 +250,24 @@ final class BindingContract {
                 ((ViewGroup) view.getParent()).removeView(view);
                 check(scope.state() == BindingScope.State.CLOSED && reconnects[0] == 1,
                         "closed scope no longer reacts to attach changes");
+
+                // A failing EnvironmentSource during attach must leave neither the scope nor the View bound.
+                View attachedView = new View(activity);
+                activity.addContentView(attachedView, new ViewGroup.LayoutParams(20, 20));
+                BindingScope failingScope = new BindingScope(2);
+                failingScope.bind(ENV);
+                failingScope.suspend();
+                boolean failed = false;
+                try {
+                    ViewLifecycleBinder.attach(attachedView, failingScope, new ViewLifecycleBinder.EnvironmentSource() {
+                        public BindingEnvironment current() { throw new IllegalStateException("env boom"); }
+                    });
+                } catch (IllegalStateException expected) {
+                    failed = true;
+                }
+                check(failed && failingScope.state() == BindingScope.State.SUSPENDED,
+                        "attach failure keeps scope suspended without registering binder");
+                failingScope.close();
             }});
         } finally {
             activity.finish();

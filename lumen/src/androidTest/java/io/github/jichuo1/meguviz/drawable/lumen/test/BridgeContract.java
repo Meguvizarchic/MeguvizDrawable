@@ -31,7 +31,7 @@ import io.github.jichuo1.meguviz.drawable.lumen.LumenSurfaceBridge.UpdateResult;
 
 import java.util.concurrent.atomic.AtomicReference;
 
-/** The bridge against the real Lumen 1.5.5 session, on live Views. Lumen runs on the main thread only. */
+/** The bridge against the real Lumen 1.6.6 (Maven Central) session, on live Views. Lumen runs on the main thread only. */
 final class BridgeContract {
     private static final BindingEnvironment ENV = new BindingEnvironment(1, 1);
     private final Instrumentation instrumentation;

@@ -165,11 +165,14 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
     @Override public void jumpToCurrentState() { requireOwner(); if (!closed && child != null) child.jumpToCurrentState(); }
 
     @Override public void setHotspot(float x, float y) {
-        requireOwner(); requireOpen(); hotspotSet = true; hotspotX = x; hotspotY = y; child.setHotspot(x, y);
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setHotspot(x, y);
+        hotspotSet = true; hotspotX = x; hotspotY = y;
     }
     @Override public void setHotspotBounds(int left, int top, int right, int bottom) {
-        requireOwner(); requireOpen(); hotspotBoundsSet = true; hotspotBounds.set(left, top, right, bottom);
-        child.setHotspotBounds(left, top, right, bottom);
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setHotspotBounds(left, top, right, bottom);
+        hotspotBoundsSet = true; hotspotBounds.set(left, top, right, bottom);
     }
     @Override public void getHotspotBounds(Rect out) {
         requireOwner();
@@ -183,17 +186,50 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
         return !closed && child != null && Build.VERSION.SDK_INT >= 23 && Api23.setLayoutDirection(child, direction);
     }
     @Override public void setAutoMirrored(boolean mirror) {
-        requireOwner(); requireOpen(); mirrorSet = true; mirrored = mirror; child.setAutoMirrored(mirror);
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setAutoMirrored(mirror);
+        mirrorSet = true; mirrored = mirror;
     }
-    @Override public boolean isAutoMirrored() { requireOwner(); return !closed && child != null && child.isAutoMirrored(); }
+    @Override public boolean isAutoMirrored() {
+        requireOwner();
+        if (closed) return false;
+        if (child != null) return child.isAutoMirrored();
+        return mirrorSet && mirrored;
+    }
 
-    @Override public void setAlpha(int value) { requireOwner(); requireOpen(); child.setAlpha(value); alphaSet = true; alpha = value; }
-    @Override public int getAlpha() { requireOwner(); return closed || child == null ? 0 : child.getAlpha(); }
-    @Override public void setColorFilter(ColorFilter value) { requireOwner(); requireOpen(); child.setColorFilter(value); filterSet = true; filter = value; }
-    @Override public ColorFilter getColorFilter() { requireOwner(); return closed || child == null ? null : child.getColorFilter(); }
+    @Override public void setAlpha(int value) {
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setAlpha(value);
+        alphaSet = true; alpha = value;
+    }
+    @Override public int getAlpha() {
+        requireOwner();
+        if (closed) return 0;
+        if (child != null) return child.getAlpha();
+        return alphaSet ? alpha : 255;
+    }
+    @Override public void setColorFilter(ColorFilter value) {
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setColorFilter(value);
+        filterSet = true; filter = value;
+    }
+    @Override public ColorFilter getColorFilter() {
+        requireOwner();
+        if (closed) return null;
+        if (child != null) return child.getColorFilter();
+        return filterSet ? filter : null;
+    }
     @Override public void setTint(int color) { setTintList(ColorStateList.valueOf(color)); }
-    @Override public void setTintList(ColorStateList value) { requireOwner(); requireOpen(); child.setTintList(value); tintSet = true; tint = value; }
-    @Override public void setTintMode(PorterDuff.Mode value) { requireOwner(); requireOpen(); child.setTintMode(value); tintModeSet = true; tintMode = value; }
+    @Override public void setTintList(ColorStateList value) {
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setTintList(value);
+        tintSet = true; tint = value;
+    }
+    @Override public void setTintMode(PorterDuff.Mode value) {
+        requireOwner(); requireNotClosed();
+        if (child != null) child.setTintMode(value);
+        tintModeSet = true; tintMode = value;
+    }
     @Override public int getOpacity() { requireOwner(); return closed || child == null ? PixelFormat.TRANSPARENT : child.getOpacity(); }
     @Override public int getIntrinsicWidth() { requireOwner(); return closed || child == null ? -1 : child.getIntrinsicWidth(); }
     @Override public int getIntrinsicHeight() { requireOwner(); return closed || child == null ? -1 : child.getIntrinsicHeight(); }
@@ -260,6 +296,8 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
             child = null;
             filter = null;
             tint = null;
+            tintMode = null;
+            alphaSet = filterSet = tintSet = tintModeSet = mirrorSet = hotspotSet = hotspotBoundsSet = false;
             invalidateSelf();
         }
     }
@@ -274,6 +312,7 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
         }
     }
     private void cancelPending() {
+        if (pendingCount == 0) return;
         ArrayList<Pending> tasks = new ArrayList<Pending>(pendingCount);
         for (ArrayList<Pending> group : pending.values()) tasks.addAll(group);
         pending.clear();
@@ -281,6 +320,7 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
         cancelTasks(tasks);
     }
     private void requireOwner() { if (Thread.currentThread() != owner) throw new IllegalStateException("wrong owner thread"); }
+    private void requireNotClosed() { if (closed) throw new IllegalStateException("wrapper is closed"); }
     private void requireOpen() { if (closed || child == null) throw new IllegalStateException("wrapper has no child or is closed"); }
 
     private void cancelTasks(ArrayList<Pending> tasks) {
@@ -292,8 +332,16 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
                 if (host != null) host.unscheduleDrawable(this, task);
             } catch (RuntimeException failure) {
                 if (first == null) first = failure;
+                else first.addSuppressed(failure);
             } catch (Error failure) {
-                if (first == null) first = failure;
+                if (first == null) {
+                    first = failure;
+                } else if (!(first instanceof Error)) {
+                    failure.addSuppressed(first);
+                    first = failure;
+                } else {
+                    first.addSuppressed(failure);
+                }
             }
         }
         if (first instanceof Error) throw (Error) first;

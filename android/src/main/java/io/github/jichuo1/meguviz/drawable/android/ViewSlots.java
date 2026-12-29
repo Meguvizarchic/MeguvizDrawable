@@ -43,6 +43,30 @@ public final class ViewSlots {
         return new BackgroundSlot(view, policy == PaddingPolicy.PRESERVE_HOST);
     }
 
+    /**
+     * Installs {@code background} on {@code view} while preserving the View's existing padding.
+     * Restores with the setter family the host originally used (relative or absolute) and skips
+     * the restore when {@code setBackground} left the padding unchanged.
+     */
+    public static void setBackgroundPreservingPadding(View view, Drawable background) {
+        if (view == null) throw new NullPointerException("view");
+        // Restore with the setter family the host used, so that absolute padding
+        // is not turned into relative padding (which flips under RTL) or vice versa.
+        boolean relative = view.isPaddingRelative();
+        int before = relative ? view.getPaddingStart() : view.getPaddingLeft();
+        int top = view.getPaddingTop();
+        int after = relative ? view.getPaddingEnd() : view.getPaddingRight();
+        int bottom = view.getPaddingBottom();
+        view.setBackground(background);
+        int nowBefore = relative ? view.getPaddingStart() : view.getPaddingLeft();
+        int nowAfter = relative ? view.getPaddingEnd() : view.getPaddingRight();
+        if (before != nowBefore || top != view.getPaddingTop() || after != nowAfter
+                || bottom != view.getPaddingBottom() || relative != view.isPaddingRelative()) {
+            if (relative) view.setPaddingRelative(before, top, after, bottom);
+            else view.setPadding(before, top, after, bottom);
+        }
+    }
+
     /** Requires API 23; earlier platforms have no public foreground property. */
     public static SlotBinding.Slot<Drawable> foreground(View view) {
         if (view == null) throw new NullPointerException("view");
@@ -66,21 +90,7 @@ public final class ViewSlots {
                 view.setBackground(value);
                 return;
             }
-            // Restore with the setter family the host used, so that absolute padding
-            // is not turned into relative padding (which flips under RTL) or vice versa.
-            boolean relative = view.isPaddingRelative();
-            int before = relative ? view.getPaddingStart() : view.getPaddingLeft();
-            int top = view.getPaddingTop();
-            int after = relative ? view.getPaddingEnd() : view.getPaddingRight();
-            int bottom = view.getPaddingBottom();
-            view.setBackground(value);
-            int nowBefore = relative ? view.getPaddingStart() : view.getPaddingLeft();
-            int nowAfter = relative ? view.getPaddingEnd() : view.getPaddingRight();
-            if (before != nowBefore || top != view.getPaddingTop() || after != nowAfter
-                    || bottom != view.getPaddingBottom() || relative != view.isPaddingRelative()) {
-                if (relative) view.setPaddingRelative(before, top, after, bottom);
-                else view.setPadding(before, top, after, bottom);
-            }
+            setBackgroundPreservingPadding(view, value);
         }
     }
 

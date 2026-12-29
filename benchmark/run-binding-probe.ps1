@@ -1,3 +1,11 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 param(
     [Parameter(Mandatory = $true)][string]$RuntimeJar,
     [ValidateRange(1, 100)][int]$Forks = 3,
@@ -23,14 +31,14 @@ $sources = @($sources | Sort-Object)
 $before = @(Get-FileHash -Algorithm SHA256 -LiteralPath $sources | ForEach-Object { "$($_.Hash) $($_.Path.Substring($root.Length + 1))" })
 $before | Set-Content -LiteralPath (Join-Path $logs 'source-sha256.txt') -Encoding utf8
 $head = & git -C $root rev-parse HEAD
+$jvmArgs = @()
+if ($View -eq 'raw') { $jvmArgs += '-XX:-DoEscapeAnalysis'; $jvmArgs += '-Dprobe.rawAllocation=true' }
 @("commit=$head", "view=$View", "runtime_jar=$RuntimeJar", 'compile=javac --release 17 -encoding UTF-8',
   "forks=$Forks", "jvm=$($jvmArgs -join ' ')") | Set-Content -LiteralPath (Join-Path $logs 'protocol.txt') -Encoding utf8
 & javac --release 17 -encoding UTF-8 -cp $RuntimeJar -d $classes $sources
 if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
 $after = @(Get-FileHash -Algorithm SHA256 -LiteralPath $sources | ForEach-Object { "$($_.Hash) $($_.Path.Substring($root.Length + 1))" })
 if (Compare-Object $before $after) { throw 'Source changed while compiling; this run is not valid.' }
-$jvmArgs = @()
-if ($View -eq 'raw') { $jvmArgs += '-XX:-DoEscapeAnalysis'; $jvmArgs += '-Dprobe.rawAllocation=true' }
 for ($fork = 0; $fork -lt $Forks; $fork++) {
     $log = Join-Path $logs "fork-$fork.csv"
     & java $jvmArgs -cp "$classes;$RuntimeJar" io.github.jichuo1.meguviz.drawable.benchmark.BindingPostAllocationProbe > $log

@@ -27,6 +27,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 
 import java.io.File;
@@ -35,6 +36,8 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import io.github.jichuo1.meguviz.drawable.android.RecipeDrawable;
+import io.github.jichuo1.meguviz.drawable.android.RecipeRipples;
+import io.github.jichuo1.meguviz.drawable.core.StateMatcherCache;
 import io.github.jichuo1.meguviz.drawable.model.DrawingRecipe;
 import io.github.jichuo1.meguviz.drawable.model.FillSpec;
 import io.github.jichuo1.meguviz.drawable.model.LayoutMetrics;
@@ -109,6 +112,8 @@ public final class ContractInstrumentation extends Instrumentation {
             statefulTintAndOwnership();
             boundsAndMetricsEdges();
             forViewMatchesTheExplicitConstructor();
+            lazyStateMatcherAndFastPaths();
+            recipeRipplesAndOutlineContract();
             if ("hardware".equals(mode)) {
                 hardwareCanvasReference();
                 result.putString("hardware_scenes", "gradient=6084; asymmetric_round_rect=6400; "
@@ -388,6 +393,98 @@ public final class ContractInstrumentation extends Instrumentation {
         } catch (NullPointerException expected) {
             check("recipe".equals(expected.getMessage()), "null recipe is refused by the constructor");
         }
+    }
+
+    private void lazyStateMatcherAndFastPaths() {
+        int pressed = android.R.attr.state_pressed;
+        StateColorList rules = new StateColorList(Arrays.asList(new StateSpec(pressed), new StateSpec()),
+                new int[] { Color.RED, Color.BLUE });
+        DrawingRecipe statefulRecipe = new DrawingRecipe(ShapeSpec.rectangle(),
+                FillSpec.statefulSolid(rules, Color.GREEN), null, LayoutMetrics.unspecified());
+        StateMatcherCache.shared().clear();
+        RecipeDrawable lazy = new RecipeDrawable(statefulRecipe, 1f);
+        lazy.setBounds(4, 5, 24, 25);
+        check(StateMatcherCache.shared().size() == 0 && bitmap(lazy).getPixel(10, 10) == Color.BLUE,
+                "construction resolves initial state directly without populating StateMatcherCache");
+        check(lazy.setState(new int[] { pressed }) && StateMatcherCache.shared().size() == 1
+                && bitmap(lazy).getPixel(10, 10) == Color.RED,
+                "first state change lazily populates StateMatcherCache and updates color");
+
+        // Transparent fill with opaque stroke skips invisible fill draw while rendering the stroke.
+        RecipeDrawable outlineOnly = drawable(ShapeSpec.roundRect(Length.px(4)),
+                FillSpec.solid(Color.TRANSPARENT), new StrokeSpec(Length.px(4), Color.BLUE),
+                LayoutMetrics.unspecified());
+        Bitmap outlineBitmap = bitmap(outlineOnly);
+        check(outlineBitmap.getPixel(14, 15) == Color.TRANSPARENT && outlineBitmap.getPixel(14, 7) == Color.BLUE,
+                "transparent fill with opaque stroke draws only the stroke");
+
+        // Zero-radius uniform roundRect matches solid rectangle.
+        RecipeDrawable zeroRound = drawable(ShapeSpec.roundRect(Length.px(0)),
+                FillSpec.solid(Color.RED), null, LayoutMetrics.unspecified());
+        check(bitmap(zeroRound).getPixel(4, 5) == Color.RED, "zero-radius roundRect fills corner");
+
+        // Horizontal gradient keeps identical endpoints when only height changes.
+        RecipeDrawable grad = drawable(ShapeSpec.rectangle(), FillSpec.linearGradient(0, 0, 1, 0,
+                new int[] { Color.RED, Color.BLUE }, new float[] { 0, 1 }), null, LayoutMetrics.unspecified());
+        grad.setBounds(4, 5, 24, 29);
+        Bitmap taller = bitmap(grad);
+        check(Color.red(taller.getPixel(6, 26)) > Color.blue(taller.getPixel(6, 26))
+                && Color.blue(taller.getPixel(21, 26)) > Color.red(taller.getPixel(21, 26)),
+                "horizontal gradient remains valid when height changes with unchanged endpoints");
+    }
+
+    private void recipeRipplesAndOutlineContract() {
+        DrawingRecipe pill = DrawingRecipe.of(ShapeSpec.roundRect(Length.dp(20)), FillSpec.solid(Color.BLUE));
+        RecipeDrawable content = new RecipeDrawable(pill, 2f);
+        content.setBounds(0, 0, 120, 60);
+        // RecipeDrawable's own empty-outline contract must stay untouched.
+        Outline rawOutline = new Outline();
+        content.getOutline(rawOutline);
+        check(rawOutline.isEmpty() && rawOutline.getAlpha() == 0f,
+                "RecipeDrawable.getOutline stays empty and transparent");
+
+        RippleDrawable ripple = RecipeRipples.create(content, 0x33FFFFFF);
+        ripple.setBounds(0, 0, 120, 60);
+        Outline outline = new Outline();
+        ripple.getOutline(outline);
+        check(!outline.isEmpty() && outline.canClip() && outline.getAlpha() == 1f,
+                "RecipeRipples provides clippable opaque rounded outline for solid uniform roundRect");
+
+        // Transparent content keeps clippable outline with 0 alpha (no opaque shadow).
+        DrawingRecipe transparent = DrawingRecipe.of(ShapeSpec.roundRect(Length.dp(14)),
+                FillSpec.solid(Color.TRANSPARENT)).withStroke(new StrokeSpec(Length.dp(1), Color.GRAY));
+        RippleDrawable transparentRipple = RecipeRipples.create(transparent, 2f, 0x33000000);
+        transparentRipple.setBounds(0, 0, 100, 48);
+        Outline transparentOutline = new Outline();
+        transparentRipple.getOutline(transparentOutline);
+        check(!transparentOutline.isEmpty() && transparentOutline.canClip() && transparentOutline.getAlpha() == 0f,
+                "transparent-fill RecipeRipples outline clips with 0 alpha");
+
+        // Mask-only ripple provides convex outline with 0 alpha.
+        RippleDrawable maskOnly = RecipeRipples.maskOnly(ShapeSpec.ellipse(), 2f, 0x33000000);
+        maskOnly.setBounds(0, 0, 40, 40);
+        Outline ovalOutline = new Outline();
+        maskOnly.getOutline(ovalOutline);
+        check(!ovalOutline.isEmpty() && ovalOutline.getAlpha() == 0f,
+                "maskOnly ellipse ripple provides non-empty 0-alpha oval outline");
+
+        // Empty bounds yield empty outline.
+        ripple.setBounds(0, 0, 0, 0);
+        Outline emptyOutline = new Outline();
+        ripple.getOutline(emptyOutline);
+        check(emptyOutline.isEmpty() && emptyOutline.getAlpha() == 0f,
+                "empty bounds produce empty outline");
+
+        // Asymmetric roundRect falls back to empty outline safely.
+        DrawingRecipe asym = DrawingRecipe.of(ShapeSpec.roundRect(
+                Length.px(12), Length.px(12), Length.px(4), Length.px(4),
+                Length.px(12), Length.px(12), Length.px(4), Length.px(4)), FillSpec.solid(Color.RED));
+        RippleDrawable asymRipple = RecipeRipples.create(asym, 1f, 0x33000000);
+        asymRipple.setBounds(0, 0, 80, 40);
+        Outline asymOutline = new Outline();
+        asymRipple.getOutline(asymOutline);
+        check(asymOutline.isEmpty() && asymOutline.getAlpha() == 0f,
+                "asymmetric roundRect falls back safely to empty outline");
     }
     private void constantStateAndOwnerIsolation() {
         int pressed = android.R.attr.state_pressed;

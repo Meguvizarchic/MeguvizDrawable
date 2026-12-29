@@ -24,6 +24,10 @@ jobs:
           java-version: '17'
       - name: JVM contracts
         run: bash gradlew --no-daemon check
+      - name: Extended stress contracts
+        run: bash gradlew --no-daemon :core:contractStress
+      - name: Host JVM probes compile check
+        run: bash benchmark/run-probes.sh --compile-only
       - name: ABI tool contracts
         run: python3 tools/test_dump_abi.py && python3 tools/test_check_abi_superset.py
       - name: Public core ABI still contains the released 1.0.0 API

@@ -225,6 +225,23 @@ final class WrapperContract {
         failingHost.scheduled.get(0).run(); failingHost.scheduled.get(1).run();
         check(runs[0] == 1, "unschedule failures cannot reactivate queued work");
         failingHostWrapper.close();
+
+        // Empty wrapper attached to a View before replaceChild must buffer tint/alpha/hotspot setters.
+        OwnedDrawableWrapper buffered = new OwnedDrawableWrapper();
+        buffered.setAlpha(77);
+        buffered.setTintList(ColorStateList.valueOf(0xffabcdef));
+        buffered.setTintMode(PorterDuff.Mode.SRC_OVER);
+        buffered.setAutoMirrored(true);
+        buffered.setHotspot(3f, 4f);
+        buffered.setHotspotBounds(2, 3, 12, 13);
+        check(buffered.getAlpha() == 77 && buffered.isAutoMirrored(), "empty wrapper reports buffered appearance");
+        ProbeDrawable lateChild = new ProbeDrawable();
+        buffered.replaceChild(lateChild);
+        check(lateChild.alpha == 77 && lateChild.tint == 0xffabcdef && lateChild.mode == PorterDuff.Mode.SRC_OVER
+                && lateChild.mirrored && lateChild.hotspotX == 3f && lateChild.hotspotY == 4f
+                && lateChild.hotspotBounds.equals(new Rect(2, 3, 12, 13)),
+                "empty wrapper replays buffered setters onto the first child");
+        buffered.close();
     }
 
     private void check(boolean value, String message) { checks++; if (!value) throw new AssertionError(message); }

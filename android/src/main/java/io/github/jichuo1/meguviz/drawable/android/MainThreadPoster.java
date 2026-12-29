@@ -18,9 +18,19 @@ import io.github.jichuo1.meguviz.drawable.cache.FlightCache;
  * poster; each subscriber still decides, on the main thread, whether the result is wanted.
  */
 public final class MainThreadPoster implements FlightCache.OwnerPoster {
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    private static volatile Handler shared;
+
+    private static Handler mainHandler() {
+        Looper main = Looper.getMainLooper();
+        Handler current = shared;
+        if (current != null && current.getLooper() == main) return current;
+        Handler next = new Handler(main);
+        shared = next;
+        return next;
+    }
 
     @Override public boolean post(Runnable task) {
-        return handler.post(task);
+        if (task == null) throw new NullPointerException("task");
+        return mainHandler().post(task);
     }
 }

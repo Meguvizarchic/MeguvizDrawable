@@ -20,8 +20,8 @@ tasks.named("check") {
 // Central Portal upload bundle.
 // The zip is a Maven repository layout of the Central-ready modules with signatures and checksums.
 // Run: gradlew -Pmeguviz.profile=bridges -Pmeguviz.sign=true -Pmeguviz.againstPublished=true centralBundle
-// :lumen is deliberately absent: lumen-engine is published only through JitPack, and a Central
-// artifact must not depend on one that Central consumers cannot resolve.
+// :lumen now resolves io.github.jichuo1:lumen-engine:1.6.6 from Maven Central, and stays out of
+// this againstPublished=1.0.0 bundle only because it requires core 1.2.0's BindingScope.claim.
 // :core and :android are absent too: 1.0.0 of both is already on Central and a release cannot be
 // replaced. Their working-tree code moves on as 1.2.0 (BindingScope.claim, FlightCache, poster); 1.1.0 was never published.
 val centralModules = listOf(":compose", ":meguviz-android", ":meguviz-ui")

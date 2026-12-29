@@ -14,6 +14,7 @@ import io.github.jichuo1.meguviz.android.runtime.core.EpochDomain;
 import io.github.jichuo1.meguviz.android.runtime.core.LifecycleScope;
 import io.github.jichuo1.meguviz.android.runtime.core.OwnerDispatcher;
 import io.github.jichuo1.meguviz.android.runtime.core.Registration;
+import io.github.jichuo1.meguviz.android.runtime.core.WorkToken;
 import io.github.jichuo1.meguviz.android.runtime.resources.ResourceSnapshot;
 import io.github.jichuo1.meguviz.android.runtime.resources.ResourceState;
 import io.github.jichuo1.meguviz.drawable.binding.BindingEnvironment;
@@ -24,7 +25,7 @@ import io.github.jichuo1.meguviz.drawable.binding.SlotBinding;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 /**
  * Connects one drawable {@link BindingScope} to the three MeguvizAndroid authorities that already
@@ -38,9 +39,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * epochs only ever grows, so any invalidation changes it.</p>
  *
  * <p><b>Two gates.</b> A {@link Request} carries the drawable scope's stamp and a MeguvizAndroid
- * {@link BindingLease}. A result installs only if both agree: the lease token must still be current
- * (attach, rebind and resource epochs) and the lifecycle active, and the drawable scope must accept
- * the stamp. Everything else is released, never installed.</p>
+ * {@link WorkToken} backed by a same-epoch {@link BindingLease}. A result installs only if both
+ * agree: the token must still be current (attach, rebind and resource epochs) and the lifecycle
+ * active, and the drawable scope must accept the stamp. Everything else is released, never
+ * installed.</p>
  *
  * <p><b>Lifecycle.</b> The bridge cannot observe lifecycle transitions, so {@link #sync()} aligns the
  * drawable scope with the lifecycle on demand: it is called by {@link #begin} and the commit paths
@@ -77,16 +79,19 @@ public final class MeguvizBinding implements AutoCloseable {
 
     /** One preparation request. Single use; hand it to exactly one commit or post. */
     public static final class Request {
+        private static final AtomicIntegerFieldUpdater<Request> USED =
+                AtomicIntegerFieldUpdater.newUpdater(Request.class, "used");
         private final MeguvizBinding owner;
         private final RequestStamp stamp;
-        private final BindingLease lease;
+        private final WorkToken token;
         private final BoundedMailbox.Slot slot;
-        private final AtomicBoolean used = new AtomicBoolean();
+        @SuppressWarnings("unused")
+        private volatile int used;
 
-        private Request(MeguvizBinding owner, RequestStamp stamp, BindingLease lease, BoundedMailbox.Slot slot) {
+        private Request(MeguvizBinding owner, RequestStamp stamp, WorkToken token, BoundedMailbox.Slot slot) {
             this.owner = owner;
             this.stamp = stamp;
-            this.lease = lease;
+            this.token = token;
             this.slot = slot;
         }
 
@@ -113,6 +118,10 @@ public final class MeguvizBinding implements AutoCloseable {
     }
 
     private static final int MAX_SLOTS = 64;
+    private static final int MAX_KEY_LENGTH = 64;
+    private static final Posting REJECTED_CAPACITY = new Posting(BoundedMailbox.Admission.REJECTED_CAPACITY, null);
+    private static final Posting REJECTED_CLOSED = new Posting(BoundedMailbox.Admission.REJECTED_CLOSED, null);
+    private static final Posting UNSUPPORTED = new Posting(BoundedMailbox.Admission.UNSUPPORTED, null);
 
     private final LifecycleScope lifecycle;
     private final ResourceState resources;
@@ -130,6 +139,8 @@ public final class MeguvizBinding implements AutoCloseable {
     private final EpochDomain[] allDependencies;
     /** Last stamp observed for each domain of {@link #allDependencies}; null until first read. */
     private final EpochDomain.Stamp[] dependencyStamps;
+    /** Reusable lease shared by all requests issued in the same attach/rebind/resource/theme epoch. */
+    private BindingLease sharedLease;
     private long projectedResourceRevision;
     private long projectedRegistryRevision;
     private BindingEnvironment projectedEnvironment;
@@ -229,7 +240,8 @@ public final class MeguvizBinding implements AutoCloseable {
     public float density() {
         dispatcher.checkOwner();
         ResourceSnapshot snapshot = resources.snapshot();
-        return snapshot.densityDpi / 160f;
+        int dpi = snapshot.densityDpi;
+        return dpi > 0 ? dpi / 160f : 1f;
     }
 
     /** True while the lifecycle is active and the drawable scope accepts new requests. */
@@ -271,9 +283,19 @@ public final class MeguvizBinding implements AutoCloseable {
         dispatcher.checkOwner();
         sync();
         requireOpen();
+        if (key == null) throw new NullPointerException("key");
+        if (key.isEmpty() || key.length() > MAX_KEY_LENGTH) {
+            throw new IllegalArgumentException("key length must be in [1,64]");
+        }
+        if (scope.state() != BindingScope.State.BOUND) {
+            throw new IllegalStateException("requests require a bound scope: " + scope.state());
+        }
+        // Acquire the mailbox slot and current-epoch token before advancing the drawable scope so a
+        // closed/over-budget mailbox never supersedes an in-flight request in scope.
+        BoundedMailbox.Slot slot = mailbox == null ? null : slotFor(key);
+        WorkToken token = currentToken();
         RequestStamp stamp = scope.begin(key);
-        BindingLease lease = lifecycle.lease(LifecycleScope.ALL, allDependencies);
-        return new Request(this, stamp, lease, mailbox == null ? null : slotFor(key));
+        return new Request(this, stamp, token, slot);
     }
 
     /**
@@ -288,40 +310,22 @@ public final class MeguvizBinding implements AutoCloseable {
         Objects.requireNonNull(installer, "installer");
         Objects.requireNonNull(releaser, "releaser");
         claim(request);
-        try {
-            if (closed || syncReleasingOnFailure(result, releaser)) {
-                releaser.release(result);
-                return UpdateResult.CLOSED;
-            }
-            final UpdateResult[] outcome = new UpdateResult[1];
-            final Throwable[] failure = new Throwable[1];
-            LifecycleScope.CommitResult gate = lifecycle.commit(request.lease.token(), new Runnable() {
-                @Override public void run() {
-                    try {
-                        outcome[0] = installUnderGate(request, result, installer, releaser);
-                    } catch (Throwable error) {
-                        // Keep the lifecycle open: its commit would close the whole scope on a throw.
-                        failure[0] = error;
-                    }
-                }
-            });
-            switch (gate) {
-                case COMPLETED:
-                    if (failure[0] != null) throw rethrow(failure[0]);
-                    return outcome[0];
-                case STALE:
-                    releaser.release(result);
-                    return UpdateResult.STALE;
-                case INACTIVE:
-                    releaser.release(result);
-                    return UpdateResult.INACTIVE;
-                default:
-                    releaser.release(result);
-                    throw new IllegalStateException("lifecycle commit failed: " + lifecycle.lastFailure());
-            }
-        } finally {
-            request.lease.close();
+        if (closed || syncReleasingOnFailure(result, releaser)) {
+            releaser.release(result);
+            return UpdateResult.CLOSED;
         }
+        // Check the exact same two gates as LifecycleScope.commit() directly, avoiding the
+        // per-call closure/array wrappers previously needed to stop LifecycleScope from closing
+        // on an installer failure.
+        if (!lifecycle.isCurrent(request.token)) {
+            releaser.release(result);
+            return UpdateResult.STALE;
+        }
+        if (!lifecycle.isActive()) {
+            releaser.release(result);
+            return UpdateResult.INACTIVE;
+        }
+        return installUnderGate(request, result, installer, releaser);
     }
 
     /**
@@ -341,31 +345,13 @@ public final class MeguvizBinding implements AutoCloseable {
         Objects.requireNonNull(releaser, "releaser");
         if (mailbox == null) throw new IllegalStateException("created without a mailbox");
         claim(request);
-        final MeguvizBinding self = this;
-        final Request item = request;
-        final AtomicBoolean ran = new AtomicBoolean();
-        Runnable action = new Runnable() {
-            @Override public void run() {
-                ran.set(true);
-                try {
-                    UpdateResult outcome = self.installFromMailbox(item, result, installer, releaser);
-                    if (listener != null) listener.onResult(outcome);
-                } catch (Throwable failure) {
-                    if (listener == null) throw rethrow(failure);
-                    listener.onFailure(failure);
-                } finally {
-                    item.lease.close();
-                }
-            }
-        };
-        Runnable release = new Runnable() {
-            @Override public void run() {
-                if (!ran.get()) releaser.release(result);
-                if (dispatcher.isOwnerThread()) item.lease.close();
-            }
-        };
-        BoundedMailbox.Submission submission = mailbox.offerState(request.slot, request.lease.token(), action, release);
-        if (!submission.accepted()) releaser.release(result);
+        PostedWork<R> work = new PostedWork<R>(this, request, result, installer, releaser, listener);
+        BoundedMailbox.Submission submission = mailbox.offerState(
+                request.slot, request.token, work, new ReleaseWork(work));
+        if (!submission.accepted()) {
+            work.releaseIfNotRun();
+            return rejectedPosting(submission.admission());
+        }
         return new Posting(submission.admission(), submission.handle());
     }
 
@@ -373,22 +359,63 @@ public final class MeguvizBinding implements AutoCloseable {
         dispatcher.checkOwner();
         if (closed) return;
         closed = true;
-        RuntimeException failure = null;
+        slots.clear();
+        Throwable failure = null;
+        BindingLease lease = sharedLease;
+        sharedLease = null;
+        if (lease != null && !lease.isClosed()) {
+            try {
+                lease.close();
+            } catch (RuntimeException error) {
+                failure = error;
+            } catch (Error error) {
+                failure = error;
+            }
+        }
         try {
             scope.close();
         } catch (RuntimeException error) {
-            failure = error;
+            failure = combineFailure(failure, error);
+        } catch (Error error) {
+            failure = combineFailure(failure, error);
         }
         if (!registration.isClosed()) {
             try {
                 lifecycle.release(registration);
             } catch (RuntimeException error) {
-                if (failure == null) failure = error;
-                else failure.addSuppressed(error);
+                failure = combineFailure(failure, error);
+            } catch (Error error) {
+                failure = combineFailure(failure, error);
             }
         }
-        if (failure != null) throw failure;
+        if (failure instanceof Error) throw (Error) failure;
+        if (failure != null) throw (RuntimeException) failure;
     }
+
+    /**
+     * Returns the token of the cached same-epoch {@link BindingLease}, or replaces it with a fresh
+     * lease when any lifecycle or resource epoch has advanced. Package-private accessors in tests
+     * rely on the lease being closed on rotation and on {@link #close()}.
+     */
+    private WorkToken currentToken() {
+        BindingLease current = sharedLease;
+        if (current != null && !current.isClosed() && lifecycle.isCurrent(current.token())) {
+            return current.token();
+        }
+        sharedLease = null;
+        if (current != null && !current.isClosed()) {
+            current.close();
+        }
+        BindingLease next = lifecycle.lease(LifecycleScope.ALL, allDependencies);
+        sharedLease = next;
+        return next.token();
+    }
+
+    /** Package-private for tests verifying same-epoch lease reuse and release on rotation/close. */
+    BindingLease sharedLeaseForTest() { return sharedLease; }
+
+    /** Package-private for tests verifying requests share the same WorkToken within one epoch. */
+    static WorkToken tokenOf(Request request) { return request.token; }
 
     private <R> UpdateResult installFromMailbox(Request request, R result, BindingScope.Installer<R> installer,
             SlotBinding.Releaser<R> releaser) {
@@ -440,7 +467,7 @@ public final class MeguvizBinding implements AutoCloseable {
     private void claim(Request request) {
         Objects.requireNonNull(request, "request");
         if (request.owner != this) throw new IllegalArgumentException("request belongs to another binding");
-        if (!request.used.compareAndSet(false, true)) throw new IllegalStateException("request already used");
+        if (!Request.USED.compareAndSet(request, 0, 1)) throw new IllegalStateException("request already used");
     }
 
     private BoundedMailbox.Slot slotFor(String key) {
@@ -457,9 +484,85 @@ public final class MeguvizBinding implements AutoCloseable {
         if (closed) throw new IllegalStateException("binding closed");
     }
 
+    private static Posting rejectedPosting(BoundedMailbox.Admission admission) {
+        if (admission == BoundedMailbox.Admission.REJECTED_CAPACITY) return REJECTED_CAPACITY;
+        if (admission == BoundedMailbox.Admission.REJECTED_CLOSED) return REJECTED_CLOSED;
+        if (admission == BoundedMailbox.Admission.UNSUPPORTED) return UNSUPPORTED;
+        return new Posting(admission, null);
+    }
+
+    private static Throwable combineFailure(Throwable first, Throwable next) {
+        if (first == null) return next;
+        if (next instanceof Error && !(first instanceof Error)) {
+            next.addSuppressed(first);
+            return next;
+        }
+        first.addSuppressed(next);
+        return first;
+    }
+
+    private static boolean isFatal(Throwable failure) {
+        return failure instanceof VirtualMachineError
+                || failure instanceof ThreadDeath
+                || failure instanceof LinkageError;
+    }
+
     private static RuntimeException rethrow(Throwable failure) {
         if (failure instanceof RuntimeException) return (RuntimeException) failure;
         if (failure instanceof Error) throw (Error) failure;
         return new IllegalStateException(failure);
+    }
+
+    private static final class PostedWork<R> implements Runnable {
+        @SuppressWarnings("rawtypes")
+        private static final AtomicIntegerFieldUpdater<PostedWork> STATE =
+                AtomicIntegerFieldUpdater.newUpdater(PostedWork.class, "state");
+        private final MeguvizBinding owner;
+        private final Request request;
+        private final R result;
+        private final BindingScope.Installer<R> installer;
+        private final SlotBinding.Releaser<R> releaser;
+        private final Listener listener;
+        @SuppressWarnings("unused")
+        private volatile int state;
+
+        PostedWork(MeguvizBinding owner, Request request, R result, BindingScope.Installer<R> installer,
+                SlotBinding.Releaser<R> releaser, Listener listener) {
+            this.owner = owner;
+            this.request = request;
+            this.result = result;
+            this.installer = installer;
+            this.releaser = releaser;
+            this.listener = listener;
+        }
+
+        @Override public void run() {
+            if (!STATE.compareAndSet(this, 0, 1)) return;
+            UpdateResult outcome;
+            try {
+                outcome = owner.installFromMailbox(request, result, installer, releaser);
+            } catch (Throwable failure) {
+                if (isFatal(failure) || listener == null) throw rethrow(failure);
+                listener.onFailure(failure);
+                return;
+            }
+            // Deliver onResult outside the installer try-block so a throwing listener never
+            // triggers onFailure for an already committed result.
+            if (listener != null) listener.onResult(outcome);
+        }
+
+        void releaseIfNotRun() {
+            if (STATE.compareAndSet(this, 0, 1)) {
+                releaser.release(result);
+            }
+        }
+    }
+
+    private static final class ReleaseWork implements Runnable {
+        private final PostedWork<?> work;
+
+        ReleaseWork(PostedWork<?> work) { this.work = work; }
+
+        @Override public void run() { work.releaseIfNotRun(); }
     }
 }
