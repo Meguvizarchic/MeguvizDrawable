@@ -29,13 +29,16 @@ public const val FOREGROUND_PROPERTY: String = "foreground"
 /**
  * A [DrawingRecipe] kept on a View foreground through MeguvizUI's property system.
  *
- * On API 23+ this delegates to [ViewSlots.foreground] with the exact same ownership, density,
- * skip-equal, host-replacement detection, and cleanup semantics as [RecipeBackground] (without
- * touching View padding). On platforms below API 23 (where [View.setForeground] does not exist),
- * [bindRecipeForeground] safely degrades to a no-op binding: [isSupported] and [isOwned] are false,
- * and [submit]/[reclaim]/[close] succeed without throwing.
+ * On API 23+ this delegates to [ViewSlots.foreground] with the exact same ownership, composite
+ * `(densityDpi, density)` tracking, skip-equal, host-replacement detection, and cleanup semantics
+ * as [RecipeBackground] (without touching View padding). Registers [FOREGROUND_PROPERTY]
+ * (`"foreground"`) exclusively so it coexists cleanly with [bindRecipeBackground] or
+ * `LumenUiBridge` on the same View. On platforms below API 23 (where [View.setForeground] does not
+ * exist), [bindRecipeForeground] safely degrades to a no-op binding: [isSupported] and [isOwned]
+ * are false, and [submit]/[reclaim]/[close] succeed without throwing.
  *
- * Owner (main) thread only, like the rest of MeguvizUI.
+ * Never store a [RecipeForeground] as a value in a `WeakHashMap<View, ...>`. Owner (main) thread
+ * only, like the rest of MeguvizUI.
  */
 public class RecipeForeground internal constructor(
     private val binding: PropertyBinding<*, DrawingRecipe>,
@@ -62,25 +65,38 @@ public class RecipeForeground internal constructor(
         fun densityUnchanged(): Boolean {
             if (!supported) return true
             val metrics = view.resources.displayMetrics
-            return writtenDensityKey != 0L && writtenDensityKey == packForegroundDensityKey(metrics.densityDpi, metrics.density)
+            return written && writtenDensityKey == packRecipeDensityKey(metrics.densityDpi, metrics.density)
         }
 
         fun write(recipe: DrawingRecipe) {
             if (!supported) return
             val metrics = view.resources.displayMetrics
             val density = metrics.density
-            val revision = packForegroundDensityKey(metrics.densityDpi, density)
-            writtenDensityKey = revision
+            val revision = packRecipeDensityKey(metrics.densityDpi, density)
             if (reclaim) {
+                val created = RecipeDrawable(recipe, density)
+                val tookOver = slot.takeOver(created, recipe, revision)
                 reclaim = false
-                val tookOver = slot.takeOver(RecipeDrawable(recipe, density), recipe, revision)
                 lost = !tookOver
-                if (tookOver) written = true
+                if (tookOver) {
+                    written = true
+                    writtenDensityKey = revision
+                }
             } else if (!written) {
                 val result = ensureWithReusableFactory(slotTarget.get(), recipe, revision, density)
-                if (result == SlotBinding.Ensure.NOT_OWNED) lost = true else written = true
-            } else if (ensureWithReusableFactory(null, recipe, revision, density) == SlotBinding.Ensure.NOT_OWNED) {
-                lost = true
+                if (result == SlotBinding.Ensure.NOT_OWNED) {
+                    lost = true
+                } else {
+                    written = true
+                    writtenDensityKey = revision
+                }
+            } else {
+                val result = ensureWithReusableFactory(null, recipe, revision, density)
+                if (result == SlotBinding.Ensure.NOT_OWNED) {
+                    lost = true
+                } else {
+                    writtenDensityKey = revision
+                }
             }
         }
 
@@ -125,26 +141,27 @@ public class RecipeForeground internal constructor(
     public fun reclaim() {
         if (!isSupported) return
         check(writer.written || writer.lost) { "nothing was installed yet" }
-        writer.reclaim = true
         binding.invalidate()
+        writer.reclaim = true
     }
 
     override fun close() {
+        var failure: Throwable? = null
         try {
             binding.close()
-        } finally {
-            releaseSlot.invoke()
+        } catch (error: Throwable) {
+            failure = error
         }
+        try {
+            releaseSlot.invoke()
+        } catch (cleanup: Throwable) {
+            failure = combineRecipeFailure(failure, cleanup)
+        }
+        if (failure != null) throw failure
     }
 }
 
-internal class ForegroundSlotRelease(private var slot: SlotBinding<Drawable>?) : () -> Unit {
-    override fun invoke() {
-        val current = slot ?: return
-        slot = null
-        current.close()
-    }
-}
+internal typealias ForegroundSlotRelease = SlotRelease
 
 internal object NoOpForegroundSlot : SlotBinding.Slot<Drawable> {
     override fun get(): Drawable? = null
@@ -152,16 +169,13 @@ internal object NoOpForegroundSlot : SlotBinding.Slot<Drawable> {
 }
 
 internal fun packForegroundDensityKey(densityDpi: Int, density: Float): Long =
-    (densityDpi.toLong() shl 32) or (java.lang.Float.floatToRawIntBits(density).toLong() and 0xFFFFFFFFL)
+    packRecipeDensityKey(densityDpi, density)
 
 internal fun createForegroundSlot(view: View?, sdkInt: Int): SlotBinding.Slot<Drawable>? {
     if (sdkInt < 23) return null
     val target = requireNotNull(view) { "view is required" }
     return ViewSlots.foreground(target)
 }
-
-private val FOREGROUND_RECIPE_EQUIVALENT: (DrawingRecipe, DrawingRecipe) -> Boolean =
-    { previous, next -> previous == next }
 
 /**
  * Binds a [RecipeForeground] to the View behind [ref].
@@ -181,7 +195,7 @@ public fun <V : View> UiSession.bindRecipeForeground(
     val supported = platformSlot != null
     val slotTarget = platformSlot ?: NoOpForegroundSlot
     val slot = SlotBinding(slotTarget)
-    val releaseSlot = ForegroundSlotRelease(slot)
+    val releaseSlot = SlotRelease(slot)
     var binding: PropertyBinding<V, DrawingRecipe>? = null
     try {
         val writer = RecipeForeground.Writer(slotTarget, slot, view, supported)
@@ -190,7 +204,7 @@ public fun <V : View> UiSession.bindRecipeForeground(
             effect = EffectMask.PAINT,
             ownership = PropertyOwnership.EXCLUSIVE,
             coalescible = true,
-            equivalent = FOREGROUND_RECIPE_EQUIVALENT,
+            equivalent = RECIPE_EQUIVALENT,
             comparisonAllowed = { writer.densityUnchanged() },
             resourceSensitive = true,
             write = { _, recipe -> writer.write(recipe) },
@@ -200,17 +214,17 @@ public fun <V : View> UiSession.bindRecipeForeground(
         onRelease(ref, releaseSlot)
         return RecipeForeground(bound, releaseSlot, writer, supported)
     } catch (failure: Throwable) {
+        var primary = failure
         try {
             binding?.close()
         } catch (cleanup: Throwable) {
-            if (cleanup !== failure) failure.addSuppressed(cleanup)
-        } finally {
-            try {
-                releaseSlot.invoke()
-            } catch (cleanup: Throwable) {
-                if (cleanup !== failure) failure.addSuppressed(cleanup)
-            }
+            primary = combineRecipeFailure(primary, cleanup)
         }
-        throw failure
+        try {
+            releaseSlot.invoke()
+        } catch (cleanup: Throwable) {
+            primary = combineRecipeFailure(primary, cleanup)
+        }
+        throw primary
     }
 }

@@ -68,7 +68,9 @@ public final class CoreOptimizationContractTest {
         flightCacheStrictLruAndConcurrentReads();
         flightCacheClearAndTrimToWeight();
         flightCacheBuilderAndStatsEdgeCases();
+        flightCacheMergedTicketChainAndCleanup();
         bindingScopeClaimLeakAndCloseReentrancy();
+        bindingScopeEpochSnapshotAndErrorHardening();
         slotBindingSameInstanceEnsureAndReentrancy();
         cornerRadiiNegativeZeroUnderflowAndNormalizeInto();
         modelSpecsAndConvenienceFactories();
@@ -594,6 +596,136 @@ public final class CoreOptimizationContractTest {
                 && mBudget.matchIndex(new int[] {0}) == 64
                 && cache.acquire(budgetRules) == null && cache.size() == 0,
                 "over-budget contradictory rules prune to O(1) bitmask constant while staying uncached");
+
+        // 5. >MAX_TABLE_RULES (>32767) early-rejects in StateMatcherCache without caching, and
+        // growable buildBitmaskPlan handles >64 live rules + early wildcard accurately.
+        int overLimit = Short.MAX_VALUE + 2;
+        List<StateSpec> hugeSpecs = new ArrayList<StateSpec>(overLimit);
+        int[] hugeColors = new int[overLimit];
+        for (int i = 0; i < 100; i++) {
+            hugeSpecs.add(new StateSpec(0x01010000 + (i % 20)));
+            hugeColors[i] = i;
+        }
+        hugeSpecs.add(new StateSpec()); // early wildcard at index 100
+        hugeColors[100] = 100;
+        for (int i = 101; i < overLimit; i++) {
+            hugeSpecs.add(new StateSpec(0x01020000 + (i % 10)));
+            hugeColors[i] = i;
+        }
+        StateColorList hugeRules = new StateColorList(hugeSpecs, hugeColors);
+        StateMatcher.PreparedMatcher mHuge = StateMatcher.prepare(hugeRules);
+        check(cache.acquire(hugeRules) == null && cache.size() == 0
+                && tableField.get(mHuge) == null
+                && mHuge.matchIndex(new int[] {0x01010000 + 19, 0}) == 19
+                && mHuge.matchIndex(new int[] {0x01020000, 0}) == 100,
+                "huge rule lists early-reject in cache and compile accurately with growable bitmask buffers");
+    }
+
+    private static void flightCacheMergedTicketChainAndCleanup() throws Exception {
+        ManualExecutor workers = new ManualExecutor();
+        ManualPoster owner = new ManualPoster();
+        FlightCache<String, String> cache = FlightCache.<String, String>builder(workers, owner).build();
+
+        QuietSubscriber s1 = new QuietSubscriber();
+        QuietSubscriber s2 = new QuietSubscriber();
+        QuietSubscriber s3 = new QuietSubscriber();
+        QuietSubscriber s4 = new QuietSubscriber();
+        Ticket<String> t1 = cache.request("k", (k, c) -> "val", s1);
+        Ticket<String> t2 = cache.request("k", (k, c) -> "val", s2);
+        Ticket<String> t3 = cache.request("k", (k, c) -> "val", s3);
+        Ticket<String> t4 = cache.request("k", (k, c) -> "val", s4);
+        check(t1.status() == Status.STARTED && t2.status() == Status.JOINED
+                && t3.status() == Status.JOINED && t4.status() == Status.JOINED,
+                "four subscribers share one flight via merged Ticket nodes");
+
+        // Cancel middle and head nodes to exercise doubly-linked unlink across all positions.
+        check(t2.cancel() && !t2.cancel() && t1.cancel(),
+                "cancelling middle and head tickets succeeds once each");
+        Field prevOrValue = Ticket.class.getDeclaredField("prevOrValue");
+        Field nextField = Ticket.class.getDeclaredField("next");
+        Field flightField = Ticket.class.getDeclaredField("flight");
+        Field subscriberField = Ticket.class.getDeclaredField("subscriber");
+        prevOrValue.setAccessible(true);
+        nextField.setAccessible(true);
+        flightField.setAccessible(true);
+        subscriberField.setAccessible(true);
+        check(prevOrValue.get(t1) == null && nextField.get(t1) == null
+                && flightField.get(t1) == null && subscriberField.get(t1) == null
+                && prevOrValue.get(t2) == null && nextField.get(t2) == null
+                && flightField.get(t2) == null && subscriberField.get(t2) == null,
+                "cancelled tickets immediately clear prevOrValue, next, flight and subscriber");
+
+        workers.runAll();
+        owner.drain();
+        check(s1.events.isEmpty() && s2.events.isEmpty()
+                && s3.events.equals(Collections.singletonList("ready:val"))
+                && s4.events.equals(Collections.singletonList("ready:val")),
+                "remaining subscribers receive delivery in FIFO order");
+        check(prevOrValue.get(t3) == null && nextField.get(t3) == null
+                && flightField.get(t3) == null && subscriberField.get(t3) == null
+                && prevOrValue.get(t4) == null && nextField.get(t4) == null
+                && flightField.get(t4) == null && subscriberField.get(t4) == null,
+                "completed tickets clear prevOrValue, next, flight and subscriber");
+        Ticket<String> ready = cache.request("k", (k, c) -> "unused", new QuietSubscriber());
+        check(ready.status() == Status.READY && "val".equals(ready.value()) && !ready.cancel(),
+                "READY ticket stores cached value in prevOrValue and cancel returns false");
+        cache.close();
+    }
+
+    private static void bindingScopeEpochSnapshotAndErrorHardening() throws Exception {
+        BindingEnvironment env1 = new BindingEnvironment(1, 0);
+        BindingEnvironment env2 = new BindingEnvironment(2, 0);
+        BindingScope scopeA = new BindingScope(7);
+        BindingScope scopeB = new BindingScope(7);
+        scopeA.bind(env1);
+        scopeB.bind(env1);
+
+        io.github.jichuo1.meguviz.drawable.binding.RequestStamp a1 = scopeA.begin("k");
+        io.github.jichuo1.meguviz.drawable.binding.RequestStamp a2 = scopeA.begin("k");
+        io.github.jichuo1.meguviz.drawable.binding.RequestStamp foreign = scopeB.begin("k");
+        Field snapField = io.github.jichuo1.meguviz.drawable.binding.RequestStamp.class.getDeclaredField("snapshot");
+        snapField.setAccessible(true);
+        check(snapField.get(a1) == snapField.get(a2) && snapField.get(a1) != snapField.get(foreign),
+                "same-epoch stamps share one immutable EpochSnapshot while distinct scopes differ");
+
+        SlotBinding.Releaser<String> noopRelease = v -> {};
+        check(scopeA.commit(foreign, "r", v -> true, noopRelease) == BindingScope.CommitOutcome.FOREIGN,
+                "foreign stamp retains FOREIGN precedence over bound scope");
+        check(scopeA.commit(a1, "r", v -> true, noopRelease) == BindingScope.CommitOutcome.STALE,
+                "superseded stamp in same snapshot is STALE");
+        check(scopeA.commit(a2, "r", v -> true, noopRelease) == BindingScope.CommitOutcome.COMMITTED,
+                "latest stamp commits via snapshot fast path");
+
+        io.github.jichuo1.meguviz.drawable.binding.RequestStamp beforeEnv = scopeA.begin("k");
+        scopeA.updateEnvironment(env2);
+        io.github.jichuo1.meguviz.drawable.binding.RequestStamp afterEnv = scopeA.begin("k");
+        check(snapField.get(beforeEnv) != snapField.get(afterEnv)
+                && scopeA.commit(beforeEnv, "r", v -> true, noopRelease) == BindingScope.CommitOutcome.STALE,
+                "environment change rotates EpochSnapshot and invalidates old stamp");
+
+        // Self-suppression guard: installer and releaser throwing the exact same instance must not fail with IAE.
+        final RuntimeException sameBoom = new IllegalStateException("same-boom");
+        try {
+            scopeA.commit(afterEnv, "r", v -> { throw sameBoom; }, v -> { throw sameBoom; });
+            throw new AssertionError("expected sameBoom");
+        } catch (IllegalStateException caught) {
+            check(caught == sameBoom && caught.getSuppressed().length == 0,
+                    "releaseAfterFailure guards against self-suppression");
+        }
+
+        // Fatal Error promotion: releaser throwing LinkageError promotes over installer RuntimeException.
+        io.github.jichuo1.meguviz.drawable.binding.RequestStamp fatalStamp = scopeA.begin("k");
+        final RuntimeException primary = new IllegalStateException("install-boom");
+        final LinkageError fatal = new LinkageError("release-fatal");
+        try {
+            scopeA.commit(fatalStamp, "r", v -> { throw primary; }, v -> { throw fatal; });
+            throw new AssertionError("expected fatal LinkageError");
+        } catch (LinkageError caught) {
+            check(caught == fatal && caught.getSuppressed().length == 1 && caught.getSuppressed()[0] == primary,
+                    "releaseAfterFailure promotes fatal Error over installer RuntimeException");
+        }
+        scopeA.close();
+        scopeB.close();
     }
 
     private static void spiNullIdAndThrowingFactory() {

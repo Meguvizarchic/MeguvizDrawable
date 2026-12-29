@@ -1,45 +1,82 @@
-# MeguvizDrawable 迁移对照与排障
+# MeguvizDrawable 迁移对照、快路径与排障
 
-本文档提供从旧绘制库或手写 Drawable/缓存方案迁移至 `MeguvizDrawable 1.2.0` 的前后对照、线程与所有权约束、常见问题排查与回退方案。
+本文档提供从旧绘制库、匿名 `RippleDrawable`、手写 padding/缓存方案迁移至 `MeguvizDrawable`（含 Central `1.2.0` 与标注 `[main/下版]` 的新能力）的前后对照、线程与所有权红线、常见排障及回退方案。
 
-## 1. 存量代码迁移范式
+## 1. 存量代码迁移与快路径范式
 
 ### 1.1 `DrawableToolbox` / 手工 `GradientDrawable` -> `DrawingRecipe` + `RecipeDrawable`
 
-**迁移前**：为每个 View 每次构造可变的 `DrawableBuilder` / `GradientDrawable`，易产生隐式状态共享、Padding 被背景覆盖或线程误用。
+**反模式**：为每个 View 或每次刷新构造可变的 `DrawableBuilder` / `GradientDrawable`，或每次绑定现拼 `new DrawingRecipe(..., LayoutMetrics.unspecified())`（多分配一个 `LayoutMetrics`）。
+
+**推荐快路径**：
 
 ```java
-// 迁移前：每次构造可变 GradientDrawable
-GradientDrawable bg = new GradientDrawable();
-bg.setCornerRadius(dp16);
-bg.setColor(0xFFFFFFFF);
-bg.setStroke(dp1, 0x1F000000);
-view.setBackground(bg);
-```
-
-**迁移后**（`1.2.0` 推荐工厂方法）：
-
-```java
-// 配方不可变，可定义为常量跨界面或跨线程复用；每个 View 独立创建 Drawable 实例
-private static final DrawingRecipe CARD_RECIPE = DrawingRecipe.of(
+// 配方不可变且惰性缓存 hashCode，应提为 static final 常量跨界面/跨线程复用
+// Central 1.2.0：
+private static final DrawingRecipe CARD_120 = DrawingRecipe.of(
         ShapeSpec.roundRect(Length.dp(16)), FillSpec.solid(0xFFFFFFFF))
         .withStroke(new StrokeSpec(Length.dp(1), 0x1F000000));
 
+// [main/下版] 单次分配 3 参工厂（零中间 DrawingRecipe）：
+private static final DrawingRecipe CARD_RECIPE = DrawingRecipe.of(
+        ShapeSpec.roundRect(Length.dp(16)),
+        FillSpec.solid(0xFFFFFFFF),
+        new StrokeSpec(Length.dp(1), 0x1F000000));
+
+// 每个 View 独占一个 RecipeDrawable（uniform 圆角零 float[8]、零 Path）
 view.setBackground(RecipeDrawable.forView(view, CARD_RECIPE));
 ```
 
-### 1.2 `StateListDrawable` -> `StateColorList` + `FillSpec.statefulSolid`
+### 1.2 匿名 `RippleDrawable` 覆写 `getOutline` -> `RecipeRipples` `[main/下版]`
 
-**迁移前**：依赖 XML `<selector>` 或运行时构造 `StateListDrawable`，AOSP 在首遍未命中时会回退到 `StateSet.WILD_CARD`。
+**反模式**：因为 `RecipeDrawable.getOutline` 故意返回空轮廓，业务代码在多处弹窗/列表项里手建两个 `RecipeDrawable`（内容 + 掩膜）再写匿名 `object : RippleDrawable(...) { override fun getOutline(...) }`。
 
-**迁移后**：按优先级顺序明确规则，末条可放空条件 `new StateSpec()`，找不到匹配时进入显式 `fallbackColor`：
+**推荐快路径**：
+
+```java
+// 带内容层 + 精确水波纹 mask + 自动凸形 Outline（支持 clipToOutline 与 elevation 阴影）：
+view.setBackground(RecipeRipples.forView(view, CARD_RECIPE, 0x22000000));
+
+// 仅需水波纹罩层（例如作为前景或容器已有独立背景；轮廓 alpha=0 仅裁剪不投阴影）：
+view.setForeground(RecipeRipples.maskOnlyForView(
+        view, ShapeSpec.roundRect(Length.dp(12)), 0x1F000000));
+```
+
+> 注：非对称圆角无法用 API 21 `Outline.setRoundRect` 表达，其轮廓保持空（alpha `0f`），但水波纹 mask 仍严格按精确异形裁剪。
+
+### 1.3 保 Padding 切换背景（RTL 安全）-> `ViewSlots`
+
+**反模式**：手写 `val l = view.paddingLeft; ... view.background = bg; view.setPadding(l, t, r, b)`——在 RTL 环境下会把 XML 的 `paddingStart`/`paddingEnd` 永久转成物理左右 padding 导致镜像错位。
+
+**推荐快路径**：
+
+```java
+// 1) 一次性安装且无需所有权追踪 [main/下版]：
+ViewSlots.setBackgroundPreservingPadding(view, RecipeDrawable.forView(view, CARD_RECIPE));
+
+// 2) 需要防业务覆写检测与作用域自动清理：
+BindingScope scope = new BindingScope(1L);
+scope.bind(new BindingEnvironment(1L, 1L));
+SlotBinding<Drawable> bgSlot = scope.slot(
+        "background",
+        ViewSlots.background(view, ViewSlots.PaddingPolicy.PRESERVE_HOST),
+        null);
+bgSlot.ensure(view.getBackground(), CARD_RECIPE, 1L, () -> RecipeDrawable.forView(view, CARD_RECIPE));
+// 若业务中途覆盖了背景，后续 ensure 返回 NOT_OWNED 绝不误覆写；需要收回时调 takeOver(...)
+```
+
+### 1.4 `StateListDrawable` -> `StateColorList` + `FillSpec.statefulSolid`
+
+**反模式**：依赖 AOSP `StateListDrawable` 隐式二次通配兜底，或在自定义热循环里反复调用 `StateMatcher.matchIndex(rules, state)`。
+
+**推荐快路径**：按优先级明确规则，未命中进入显式 `fallbackColor`；`RecipeDrawable` 首次状态变化时自动经 `StateMatcherCache.shared()` 惰性编译查找表，纯 Java 独立调用方可持有 `StateMatcher.prepare(rules)`（`O(state.length)` 3 层快路径 + `K <= 64` 64-bit bitmask 求值器）：
 
 ```java
 StateColorList colors = new StateColorList(
         Arrays.asList(
                 new StateSpec(-android.R.attr.state_enabled), // 禁用态优先（负号表示非）
                 new StateSpec(android.R.attr.state_pressed),  // 按下态
-                new StateSpec()                               // 默认规则
+                new StateSpec()                               // 显式默认规则
         ),
         new int[] { 0xFF9AA0A6, 0xFF1E4FD8, 0xFF3366FF }
 );
@@ -48,11 +85,14 @@ DrawingRecipe buttonRecipe = DrawingRecipe.of(
         FillSpec.statefulSolid(colors, 0xFF3366FF));
 ```
 
-### 1.3 `LruCache<Key, Bitmap>` 背景光栅化 -> `FlightCache`
+### 1.5 `LruCache<Key, Bitmap>` 与低内存清理 -> `FlightCache`
 
-**迁移前**：多个页面/卡片冷启动同时触发同一 key 重复绘制；没有代次检查和取消机制，界面销毁后回调仍写回或误回收正在屏幕显示中的 Bitmap。
+**反模式**：
+- 绘制线程未命中时同步渲染；
+- 收到 `onTrimMemory` 时加锁把整个 `FlightCache` 替换成新实例并 `previous.close()`（白白取消所有在途工作）；
+- 调用 `request(...)` 后忘记同步处理 `Status.READY`（导致命中时界面空白）。
 
-**迁移后**（使用 `MainThreadPoster` 与 `BitmapWeigher.INSTANCE`）：
+**推荐快路径**：
 
 ```java
 FlightCache<TileKey, Bitmap> tileCache = FlightCache.<TileKey, Bitmap>builder(workers, new MainThreadPoster())
@@ -62,14 +102,14 @@ FlightCache<TileKey, Bitmap> tileCache = FlightCache.<TileKey, Bitmap>builder(wo
         .maxFlights(8)
         .build();
 
-// 绘制路径仅只读查询：
+// 1) 绘制路径：无锁 0 B 只读查表，绝不阻塞
 Bitmap ready = tileCache.peek(key);
 if (ready != null) {
     canvas.drawBitmap(ready, 0f, 0f, null);
     return;
 }
 
-// 异步准备：必须同步判断 READY，命中时不会回调 onReady
+// 2) 异步准备：必须同步判断 READY（命中路径无锁 0 B，且绝不回调 onReady）
 FlightCache.Ticket<Bitmap> ticket = tileCache.request(key, (k, cancel) -> renderTile(k, cancel),
         new FlightCache.Subscriber<Bitmap>() {
             @Override public boolean isCurrent() { return generation == activeGeneration; }
@@ -79,70 +119,67 @@ FlightCache.Ticket<Bitmap> ticket = tileCache.request(key, (k, cancel) -> render
 if (ticket.status() == FlightCache.Status.READY) {
     installAndInvalidate(ticket.value());
 }
-// 界面分离或不再需要该图块时在主线程取消：
-// ticket.cancel();
+
+// 3) 响应系统 onTrimMemory [main/下版]：原地按权重裁剪或清空，保留在途飞行且不关闭缓存
+// 轻度压力：tileCache.trimToWeight(8L * 1024 * 1024);
+// 重度压力：tileCache.clear();
+// 4) 界面离场在主线程取消并释放 ticket 引用：ticket.cancel(); ticket = null;
 ```
 
-### 1.4 保护宿主 Padding 与业务主动覆盖 -> `BindingScope` + `ViewSlots`
+### 1.6 接入 `MeguvizAndroid`、`MeguvizUI` 与 `Lumen 1.6.6`
 
-当 View 的背景可能在业务层被临时替换，或 View 在 XML 中预设了不可被背景破坏的内边距时，使用 `SlotBinding`：
+- **`MeguvizAndroid` 宿主**：
+  - 纯主线程：`MeguvizBinding.create(viewScope.lifecycle(), viewScope.resources().state())`；
+  - 后台准备回主线程安装：五参 `create(..., mailbox, registrySource, epoch)`；**复用同一 `MeguvizBinding` 实例反复 `begin(key)`/`post(...)`**，自动命中同纪元共享 `BindingLease` 与双槽无锁 `PostedWork` 复用快路径（切忌每次刷新重建 `MeguvizBinding`）。
+- **`MeguvizUI` 宿主**：
+  - 同一个 `ViewRef` 可同时绑定背景与前景且零冲突，两者均自动跟踪 `(densityDpi, density)` 浮点密度变更：
+    ```kotlin
+    val bg = uiSession.bindRecipeBackground(viewRef)      // Central 1.2.0；与 LumenUiBridge 共享 "background" 互斥
+    val fg = uiSession.bindRecipeForeground(viewRef)      // [main/下版] API 23+ 走 foreground，API < 23 自动 no-op
+    bg.submit(cardRecipe)
+    fg.submit(highlightBorderRecipe)
+    ```
+- **`Lumen` 1.6.6 宿主（源码桥 `-Pmeguviz.profile=bridges`）**：
+  - 液态/磨砂表面：`LumenSurfaceBridge(scope, session, ownsSession = false)` + `bindSource(view, options, contentSource, enhancements)` `[main/下版]` + `reg.update(options, enhancements)`（共享会话**必须**传 `ownsSession = false`）；
+  - 棱镜玻璃：`LumenPrismBridge.attach(scope, session, ownsSession = false)` 或静态一次性 `LumenPrismBridge.bind(scope, view, palette, options, session, source)` `[main/下版]`。
 
-```java
-BindingScope scope = new BindingScope(1L);
-scope.bind(new BindingEnvironment(1L, 1L));
-SlotBinding<Drawable> bgSlot = scope.slot(
-        "background",
-        ViewSlots.background(view, ViewSlots.PaddingPolicy.PRESERVE_HOST),
-        null);
-
-bgSlot.ensure(view.getBackground(), cardRecipe, 1L, () -> RecipeDrawable.forView(view, cardRecipe));
-// 若业务中途执行 view.setBackground(customDrawable)，后续 ensure 返回 NOT_OWNED 且不覆盖业务图
-// 需要收回控制权时显式调用：
-// bgSlot.takeOver(RecipeDrawable.forView(view, newRecipe), newRecipe, 2L);
-```
-
-### 1.5 接入 `MeguvizAndroid` 或 `MeguvizUI`
-
-- **`MeguvizAndroid` 宿主**：用 `MeguvizBinding.create(viewScope.lifecycle(), viewScope.resources().state())`（纯主线程）或五参 `create(..., mailbox, registrySource, epoch)`（后台计算后通过 `BoundedMailbox` 回主线程安装），`BindingLease` 与 `BindingScope` 双重校验后才安装。
-- **`MeguvizUI` 宿主**：用 `val bg = uiSession.bindRecipeBackground(viewRef)`，调用 `bg.submit(recipe)`；当宿主覆盖背景后可通过 `bg.isOwned` 感知并在需要时调用 `bg.reclaim()`。
-
-### 1.6 Compose 迁移
-
-将 Compose 中手写 `Canvas` 圆角描边与状态颜色切换替换为 `rememberRecipePainter`：
+### 1.7 Compose 迁移与折叠屏/动态 DPI 应对
 
 ```kotlin
-val state = DrawableState(
-    enabled = enabled,
-    pressed = isPressed,
-    focused = isFocused,
-)
-val painter = rememberRecipePainter(recipe = cardRecipe, state = state, mirrorInRtl = true)
+val state = DrawableState(enabled = enabled, pressed = isPressed, focused = isFocused)
+val painter = rememberRecipePainter(recipe = CARD_RECIPE, state = state, mirrorInRtl = true)
 Box(modifier = Modifier.paint(painter, contentScale = ContentScale.FillBounds))
 ```
 
-## 2. 线程、所有权与边界规则
+- **动态密度 / 折叠屏切换**：`rememberRecipePainter`、`UiSession.bindRecipeBackground` 与 `UiSession.bindRecipeForeground` 自动随 `density` / `densityDpi` 重建 `RecipeDrawable`；纯 View 宿主手用 `RecipeDrawable.forView` / `RecipeRipples.forView` 时，应在 `onConfigurationChanged` 或检测到 `view.resources.displayMetrics.density` 变化时重建实例。
+
+## 2. 线程、所有权与防泄漏红线
+
+> **【头号避坑红线】绝不将 `Drawable` / `SlotBinding` / `Lumen*Bridge.Registration` 存入 `WeakHashMap<View, ...>`！**
+> `RecipeDrawable`（经 `Drawable.Callback`）、`SlotBinding`（经 `ViewSlots`）、`LumenSurfaceBridge.Registration` 与 `LumenPrismBridge.Registration` 均强引用目标 `View`。以 `View` 为弱键、上述对象为值会形成 `WeakHashMap.Entry → Value → View` 强引用环，导致整个 `Activity`/`View` 树永久无法 GC。请始终把生命周期交给 `BindingScope`/`UiSession`/`LifecycleScope` 托管，或将值包裹在 `WeakReference` 中。
 
 | 对象 / 方法 | 线程限制 | 所有权与共享边界 |
 | --- | --- | --- |
-| `DrawingRecipe` / `ShapeSpec` / `FillSpec` / `StateColorList` / `RequestStamp` | 任意线程 | 完全不可变、按值比较，可全局静态共享与跨线程传递 |
-| `RecipeDrawable` / `OwnedDrawableWrapper` | 仅创建（owner）线程 | **严禁多个 View 共用同一 Drawable 实例**；密度变化须新建实例 |
-| `RecipePainter` | 仅 Compose UI 线程 | 一对一拥有一个 `RecipeDrawable`；脱离组合自动 `close()`，手动构造需自行 `close()` |
-| `BindingScope` / `SlotBinding` / `ViewSlots` | 仅创建（owner）线程 | `close()` 按逆序释放登记资源，仅清除仍属于自己的槽位 |
-| `FlightCache.request` / `peek` / `computeNow` | 线程安全 | `Ticket.cancel()` 与 `Subscriber` 回调在 owner 线程；不要在 `EvictionListener` 中直接 `recycle()` 仍在屏幕上引用的 Bitmap |
+| `DrawingRecipe` / `ShapeSpec` / `FillSpec` / `StateColorList` / `RequestStamp` | 任意线程 | 完全不可变、按值比较，提为常量全局共享 |
+| `RecipeDrawable` / `RecipeRipples` 返回值 / `OwnedDrawableWrapper` | 仅创建（owner）线程 | **严禁多个 View 共用同一 Drawable 实例**；密度变化须新建 |
+| `RecipePainter` | 仅 Compose UI 线程 | 一对一拥有 `RecipeDrawable`；组合遗忘自动 `close()`，手动构造须自行 `close()` |
+| `BindingScope` / `SlotBinding` / `ViewSlots` / `Lumen*Bridge` | 仅创建（owner）线程（`LumenPrismBridge` 额外强制主 Looper） | `close()` 逆序释放并提升 Fatal `Error`，仅清除仍属自己的槽位 |
+| `FlightCache.request` / `peek` / `computeNow` / `clear` / `trimToWeight` | 线程安全 | `Ticket.cancel()` 与 `Subscriber` 回调在 owner 线程；终态后及时丢弃 `Ticket` 引用；勿在 `EvictionListener` 中直接 `recycle()` 在屏 Bitmap |
 
 ## 3. 高频错误与排障对照表
 
 | 报错 / 现象 | 原因 | 处理方法 |
 | --- | --- | --- |
-| `IllegalArgumentException: optical insets are not supported by this backend` | `LayoutMetrics` 的 `opticalInset*` 非 `0` | 将 `opticalInsetLeft/Top/Right/Bottom` 设为 `0`，或使用 `DrawingRecipe.of(...)` |
-| `IllegalArgumentException: stroke is too wide for these bounds` | `StrokeSpec` 宽度 `>=` 边界宽或高 | 缩小描边宽度，或在布局测量宽高中预留充足尺寸 |
-| `FlightCache.request` 返回 `READY` 但界面一直空白 | 缓存命中路径不回调 `Subscriber.onReady` | 紧接 `request` 后判断 `ticket.status() == READY` 并直接取 `ticket.value()` |
-| 配置变更后多块屏幕/显示器密度切换导致圆角大小不对 | `RecipeDrawable.forView` 仅在构造时读取一次密度 | 密度变化后重建 `RecipeDrawable`，或使用 `rememberRecipePainter` / `UiSession.bindRecipeBackground` |
-| View 设置了 `elevation` 或 `clipToOutline = true` 但无阴影/裁剪 | `RecipeDrawable.getOutline` 有意返回空轮廓（alpha 0） | 若必须依赖系统轮廓阴影与裁剪，由外层容器提供平台 Outline 或手动 `ViewOutlineProvider` |
-| `IllegalArgumentException: key already claimed: background` | 同一 `BindingScope` 内重复绑定或 `LumenSurfaceBridge` 已占用 `"background"` | 协调使用唯一属性归属，或将另一方绑定至不同 `propertyId` / `key` |
-| 找不到 `meguviz-drawable-lumen:1.2.0` | 该桥接模块未上传 Maven Central | 改为从 `MeguvizDrawable` 源码通过 `-Pmeguviz.profile=bridges` 构建或使用本地 staging |
+| 依赖 Central `1.2.0` 编译找不到 `RecipeRipples` / `bindRecipeForeground` / `clear()` / `of(s,f,st)` | 这些 API 为当前 `main` 新增，Central `1.2.0` 不可变快照中尚不包含 | 切至源码/本地 staging 构建或升级下一发布版本；若锁定 `1.2.0` 请改用 2 参 `of().withStroke()`、`ViewSlots.background` 等 1.2.0 API |
+| `IllegalArgumentException: optical insets are not supported by this backend` | `LayoutMetrics.opticalInset*` 非 `0` | 将 `opticalInset*` 置 `0`，或使用 `DrawingRecipe.of(...)` |
+| `IllegalArgumentException: stroke is too wide for these bounds` | 描边宽 `>=` 边界宽或高 | 缩小描边宽度或确保最小测量尺寸（Compose `RecipePainter` 在 `main` 上已自动跳过绘制防崩） |
+| `FlightCache.request` 返回 `READY` 但界面空白 | 命中路径走无锁快路径，**不回调 `Subscriber.onReady`** | 紧接 `request` 后判 `ticket.status() == READY` 并同步读取 `ticket.value()` |
+| 折叠屏/多屏切换密度后圆角描边比例错位 | `RecipeDrawable.forView` / `RecipeRipples.forView` 仅构造时读一次密度 | 配置/密度变化时重建，或使用 `rememberRecipePainter` / `UiSession.bindRecipeBackground` / `bindRecipeForeground` |
+| `RecipeDrawable` 配 `elevation` / `clipToOutline` 无阴影或裁剪 | `RecipeDrawable.getOutline` 为保 1.0.0 契约有意返回空轮廓 | `[main/下版]` 改用 `RecipeRipples.forView(...)` / `maskOnlyForView(...)`，或由外层容器提供 `ViewOutlineProvider` |
+| `IllegalArgumentException: key already claimed: background` | 同一 `BindingScope` 或 `UiSession` 节点下重复占用了 `"background"` | 协调唯一背景所有者；前景层可改用 `UiSession.bindRecipeForeground`（`"foreground"`）或不同 key |
+| 找不到 `meguviz-drawable-lumen` 线上制品 | `:lumen` 依赖 `core 1.2.0` `BindingScope.claim` 暂未上 Central | 从仓库通过 `-Pmeguviz.profile=bridges` 构建（自动解析 Central `io.github.jichuo1:lumen-engine:1.6.6`，无需 JitPack） |
 
 ## 4. 安全回退方案
 
-1. **按控件局部回退**：`RecipeDrawable` 与原生 `android.graphics.drawable.Drawable` 兼容，若个别页面强依赖平台 `Outline` 阴影或 `BlendMode` tint，可直接换回原生 `GradientDrawable` 或将 `View` 背景交还宿主管理（`BindingScope.close()` / `SlotBinding.close()` 仅清除本库安装的对象，不破坏宿主之后设置的背景）。
-2. **版本回退**：若仅消费纯基础能力且需临时退回 `1.0.0`，须同时去掉仅在 `1.2.0` 新增的 `DrawingRecipe.of`、`withStroke`、`withMetrics`、`RecipeDrawable.forView`、`FlightCache`、`StateMatcherCache`、`MainThreadPoster`、`BitmapWeigher` 与 `BindingScope.claim` 调用，改回四参 `DrawingRecipe` 与两参 `RecipeDrawable` 构造器；三座已发布的桥接库均从 `1.2.0` 起上 Central，无 `1.0.0` 线上桥接制品可退回。
+1. **按控件局部回退**：`RecipeDrawable` 与 `RecipeRipples` 产物均为标准 `android.graphics.drawable.Drawable`/`RippleDrawable`；`BindingScope.close()` / `SlotBinding.close()` 仅清除本库安装的实例，不破坏宿主之后设置的背景，可逐控件无痛回退。
+2. **版本回退**：若仅消费纯基础能力退回 `1.0.0`，须同时去掉 `1.2.0` 新增的 `DrawingRecipe.of`、`withStroke`、`withMetrics`、`RecipeDrawable.forView`、`FlightCache`、`StateMatcherCache`、`MainThreadPoster`、`BitmapWeigher`、`BindingScope.claim` 及全部 `[main/下版]` API；三座已上 Central 的桥接制品自 `1.2.0` 起发布，无 `1.0.0` 线上桥接制品。

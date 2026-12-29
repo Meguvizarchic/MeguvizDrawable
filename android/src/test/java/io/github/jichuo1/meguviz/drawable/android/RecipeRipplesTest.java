@@ -78,6 +78,16 @@ public final class RecipeRipplesTest {
         assertEquals(20f,
                 RecipeRipples.resolveOutlineRadius(
                         ShapeSpec.roundRect(Length.dp(Float.MAX_VALUE)), 2f, 100f, 40f), 0f);
+
+        // Invalid densities (<= 0, NaN, Infinity) must yield empty outline / -1f even for uniform shapes.
+        float[] badDensities = { 0f, -2f, Float.NaN, Float.POSITIVE_INFINITY };
+        ShapeSpec uniformRound = ShapeSpec.roundRect(Length.dp(12f));
+        for (int i = 0; i < badDensities.length; i++) {
+            assertEquals(RecipeRipples.OUTLINE_EMPTY,
+                    RecipeRipples.resolveOutlineKind(uniformRound, badDensities[i], 100f, 40f));
+            assertEquals(-1f,
+                    RecipeRipples.resolveOutlineRadius(uniformRound, badDensities[i], 100f, 40f), 0f);
+        }
     }
 
     @Test public void outlineAlphaDistinguishesOpaqueTransparentMaskOnlyAndStateful() {

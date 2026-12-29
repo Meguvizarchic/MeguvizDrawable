@@ -1,30 +1,27 @@
 # 工程状态
 
-## 当前发布口径
+本页汇总 `MeguvizDrawable` 当前的模块发布口径、工具链基线、门禁覆盖与已知未覆盖边界（历史过程验证流水见 [VERIFICATION.md](VERIFICATION.md)，打包与上传步骤见 [RELEASE.md](RELEASE.md)）。
 
-- `meguviz-drawable-core`、`meguviz-drawable-android`、`meguviz-drawable-compose`、`meguviz-drawable-meguviz-android` 与 `meguviz-drawable-meguviz-ui` 的 `1.2.0` 制品及家族 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 均已发布至 Maven Central（`1.0.0` core/android 保持不可变历史版本，`1.1.0` 从未发布且已被 `1.2.0` 取代）。
-- `meguviz-drawable-lumen`（依赖 `BindingScope.claim` 与 `lumen-engine`）暂未进入 Central，仅支持从源码或本地 staging 构建，详见 [RELEASE.md](RELEASE.md) 与 [BRIDGES.md](BRIDGES.md)。
+## 双轨发布与模块矩阵
 
-## 历史工程门禁快照（2026-10-28）
+| 模块 / 制品（`io.github.jichuo1.meguviz`） | 字节码 / minSdk | Maven Central 状态 | 当前 `main`（下一版本）增量状态 |
+| --- | --- | --- | --- |
+| `meguviz-drawable-core` (`:core`) | Java 8 / JVM 8+（零依赖） | `1.2.0` 已发布（`meguviz-bom:1.2.0`） | 新增 `DrawingRecipe.of(s,f,st)`、`ShapeSpec.uniformRadius/radiusAt`、`CornerRadii.normalizeInto`、`FlightCache.clear/trimToWeight`；无锁 `FlightCache` + 单对象 40 B `Ticket`、3 层 `StateMatcher`、`RequestStamp.EpochSnapshot` |
+| `meguviz-drawable-android` (`:android`) | Java 8 / API 21（零 `kotlin-stdlib`） | `1.2.0` 已发布（`meguviz-bom:1.2.0`） | 新增 `RecipeRipples`、`ViewSlots.setBackgroundPreservingPadding`；`RecipeDrawable` 惰性 `strokePaint`/`roundedPath` 与 uniform 零数组快路径 |
+| `meguviz-drawable-compose` (`:compose`) | Java 17 + Kotlin / API 23 | `1.2.0` 已发布（`meguviz-bom:1.2.0`） | `RecipePainter` 增加非有限 DP 圆角、超宽描边与渐变端点坍塌安全跳过守卫 |
+| `meguviz-drawable-meguviz-android` (`:meguviz-android`) | Java 17 纯 Java / API 27 | `1.2.0` 已发布（`meguviz-bom:1.2.0`） | 零公开 ABI 变更；内部落地同纪元共享 `BindingLease`、双槽无锁 `PostedWork` 池与 `commit()` 直接双门禁 |
+| `meguviz-drawable-meguviz-ui` (`:meguviz-ui`) | Java 17 + Kotlin / API 27 | `1.2.0` 已发布（`meguviz-bom:1.2.0`） | 新增 `FOREGROUND_PROPERTY`、`RecipeForeground`、`UiSession.bindRecipeForeground`；复合 `(densityDpi, density)` 追踪与工厂复用 |
+| `meguviz-drawable-lumen` (`:lumen`) | Java 17 纯 Java / API 27 | **仅源码构建**（依赖 `:core 1.2.0` `BindingScope.claim`） | 已切至 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack）；新增 `LumenSurfaceBridge.bindSource` + `LumenSurfaceEnhancements`、`LumenPrismBridge` 及终态句柄清理 |
 
-下表记录 2026-10-28 阶段性门禁盘点状态；2026-11 以来已完成共享单飞缓存 `FlightCache`、状态表缓存 `StateMatcherCache`、四座可选桥接实现与 `1.2.0` 发布打包，后续演进验证记录见 [VERIFICATION.md](VERIFICATION.md)。
+> **历史版本号说明**：`1.0.0`（`core` / `android`）为 Central 历史不可变基线；`1.1.0` 从未发布，已被 `1.2.0` 取代（`docs/abi/1.1.0` 仅作历史校验链保留）。Central `1.2.0` 一经发布不可覆盖，上述 `main` 增量需通过源码/本地 staging 构建或随下一递增版本号发布。
 
-| 门禁 | 2026-10-28 快照状态 | 主要未覆盖项 |
-| --- | --- | --- |
-| G0 基线 | `IN_PROGRESS` | 依赖制品、运行轨迹和实验协议尚未完整核验 |
-| G1 迁移 | `IN_PROGRESS` | 隔离候选依赖图、R8、debug APK 与控件对照已验证；固定签名 release APK、真实页面与 Hook 仍缺证据 |
-| G2 纯 JVM | `IN_PROGRESS` | 完整模型、独立参考与缓存全矩阵持续补齐 |
-| G3 Android 与绑定 | `IN_PROGRESS` | API 21/22/34/37 模拟器及部分真机合同已推进，真机全矩阵待补齐 |
-| G4 独立消费者 | `IN_PROGRESS` | 独立 consumer/provider 与桥接制品的完整独立消费验证待补齐 |
-| G5 发布验证 | `IN_PROGRESS` | 真实业务页面与多设备硬件加速对照待验证 |
-| G6 高级专项 | `NOT_STARTED` | 专项渲染能力与净收益验证待启动 |
+## 工具链、许可与 CI 基线
 
-## 阶段性技术进展摘要
+- **工具链（当前 `main`）**：Gradle `9.9.4`、AGP `9.5.3`、Kotlin `2.5.0`（元数据 `2.5.0`，源码构建 Kotlin 消费方须 `2.4+`；已发布 Central `1.2.0` 制品由 Kotlin `2.4.21` / 元数据 `2.4.0` 编译，消费方 `2.3+`）、Compose BOM `2026.09.00`、`androidx-activity 1.13.0`、Maven Central `io.github.jichuo1:lumen-engine:1.6.6`；全仓零 JitPack，Java 字节码地板（Java 8 / Java 17）不变。
+- **许可协议**：`AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)` 与可选 `Apache 2.0-NC License` 双许可（`LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC`），由 `.github/workflows/agplnc-compliance.yml` 与 `tools/verify_candidate_licenses.py` 强制校验。
+- **自动化 CI（`.github/workflows/ci.yml`）**：覆盖 `host`（`check`、`:core:contractStress`、`benchmark/run-probes.sh --compile-only`、ABI 工具单测、`:core` 对 `1.0.0` ABI 超集检查）、`android`（构建/Lint/`androidTest` APK、staging 许可校验、`:android` 对 `1.0.0` ABI 超集检查、独立 `fixtures/consumer` 与 `fixtures/provider` Gradle Metadata/POM + R8 校验）、`bridges`（6 模块 `check`、`-Pmeguviz.againstPublished=true` 对 Central `1.0.0` 三桥检查、4 桥 `androidTest` APK、全制品许可校验）。另设手动触发的 API 21/22 模拟器工作流 `.github/workflows/api21-22.yml`。
 
-- **核心与 Android**：`CoreContractTest`（及可选 `:core:contractStress`）、`FlightCache`、`StateMatcherCache`、`RecipeDrawable.forView`、Model 哈希缓存与 `BindingScope` 均在宿主 JVM 通过对应合同验证；API 21/22/33/34/37 的部分模拟器与真机合同见 [VERIFICATION.md](VERIFICATION.md)。
-- **桥接模块**：Compose（89 项，含 PixelCopy）、MeguvizAndroid（17 项）、MeguvizUI（58 项）与 Lumen 1.5.5（45 项）已在宿主 JVM 与单台 API 34 模拟器通过合同验证。
-- **原始测量轨迹**：2026-11-08 起的性能探针原始 CSV 已纳入 `docs/engineering/evidence/runs/`；更早日志与本机环境记录仅保留在本地。
+## 已知未覆盖边界
 
-## 适用范围与验证说明
-
-- 历史门禁快照与局部设备结果不代表全 API 版本（尤其 API 21–26 的真实真机硬件路径）或全量业务页面的完整回归通过；消费方升级或集成新版本时应结合目标设备执行集成与渲染验收。
+- 自动化宿主测试、静态 ABI 检查与 JVM 性能探针不能替代真机硬件加速渲染、ART GC 与全版本矩阵验证。
+- 尚未完整覆盖的组合包括：API 23–26 上的 Compose 桥、API 27–33 上的各桥接模块、Lumen `1.6.6` 新重载与 `LumenPrismBridge` 的多机型 GPU 实测、`R8` 混淆后的桥接端到端行为，以及真实业务页面的帧率与功耗表现；接入方升级时须在目标设备独立验收。

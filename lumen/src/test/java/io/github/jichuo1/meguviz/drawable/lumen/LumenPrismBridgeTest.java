@@ -157,6 +157,28 @@ public final class LumenPrismBridgeTest {
         assertEquals(1, backend.closeSessionCalls);
     }
 
+    @Test public void closePromotesFatalErrorOverNonFatalAssertionError() {
+        BindingScope scope = boundScope();
+        FakePrismBackend backend = new FakePrismBackend();
+        LumenPrismBridge bridge = LumenPrismBridge.attachForTest(scope, backend, false, mainThreadChecker());
+
+        bridge.bindInternal("first", null, PALETTE_A, new LumenPrismOptions(), null);
+        FakeBoundPrism firstHandle = backend.lastPrism;
+        bridge.bindInternal("second", null, PALETTE_A, new LumenPrismOptions(), null);
+        FakeBoundPrism secondHandle = backend.lastPrism;
+
+        secondHandle.failClose = new AssertionError("non-fatal-error");
+        firstHandle.failClose = new LinkageError("fatal-linkage");
+        try {
+            bridge.close();
+            fail("fatal LinkageError must be promoted over non-fatal AssertionError");
+        } catch (LinkageError expected) {
+            assertEquals("fatal-linkage", expected.getMessage());
+            assertEquals(1, expected.getSuppressed().length);
+            assertEquals("non-fatal-error", expected.getSuppressed()[0].getMessage());
+        }
+    }
+
     @Test public void strictMainThreadCheckRejectsBackgroundCallsAndNullArgsAreRejected() throws Exception {
         BindingScope scope = boundScope();
         FakePrismBackend backend = new FakePrismBackend();

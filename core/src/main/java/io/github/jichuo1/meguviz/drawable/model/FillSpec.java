@@ -38,16 +38,30 @@ public final class FillSpec {
         this.stops = ownedStops;
         this.stateColors = stateColors;
     }
+    /** Creates a constant sRGB ARGB solid fill. */
     public static FillSpec solid(int color) {
         return new FillSpec(Kind.SOLID, color, 0, 0, 0, 0, NO_COLORS, NO_STOPS, null);
     }
-    /** Uses fallbackColor when no ordered rule matches the current state. */
+    /**
+     * Creates a stateful solid fill evaluated in declaration order (first match wins, no AOSP
+     * second wildcard pass). Uses {@code fallbackColor} when no rule in {@code rules} matches.
+     *
+     * @throws NullPointerException if {@code rules} is null
+     */
     public static FillSpec statefulSolid(StateColorList rules, int fallbackColor) {
         if (rules == null) throw new NullPointerException("rules");
         return new FillSpec(Kind.STATEFUL_SOLID, fallbackColor, 0, 0, 0, 0,
                 NO_COLORS, NO_STOPS, rules);
     }
-    /** Endpoints are bounds-relative coordinates in [0, 1]; stop positions use the same range. */
+    /**
+     * Creates a linear gradient fill. Endpoints and stops are bounds-relative coordinates in
+     * {@code [0, 1]}; {@code start} and {@code end} must differ, and {@code colors}/{@code stops}
+     * must have the same length in {@code [2, 64]} with non-decreasing finite stops. Input arrays
+     * are defensively copied.
+     *
+     * @throws NullPointerException if {@code colors} or {@code stops} is null
+     * @throws IllegalArgumentException if endpoints collapse or coordinates/stops are out of range
+     */
     public static FillSpec linearGradient(float startX, float startY, float endX, float endY,
             int[] colors, float[] stops) {
         fraction(startX); fraction(startY); fraction(endX); fraction(endY);
@@ -72,15 +86,29 @@ public final class FillSpec {
         return new FillSpec(Kind.LINEAR_GRADIENT, 0, startX, startY, endX, endY, colorCopy, stopCopy, null);
     }
     public Kind kind() { return kind; }
-    /** Valid only for a solid fill. */
+    /**
+     * Returns the ARGB color for {@link Kind#SOLID}.
+     *
+     * @throws IllegalStateException if {@link #kind()} is not {@link Kind#SOLID}
+     */
     public int color() {
         if (kind != Kind.SOLID) throw new IllegalStateException("not a solid fill");
         return color;
     }
+    /**
+     * Returns the ordered state rules for {@link Kind#STATEFUL_SOLID}.
+     *
+     * @throws IllegalStateException if {@link #kind()} is not {@link Kind#STATEFUL_SOLID}
+     */
     public StateColorList stateColors() {
         if (kind != Kind.STATEFUL_SOLID) throw new IllegalStateException("not a stateful fill");
         return stateColors;
     }
+    /**
+     * Returns the fallback ARGB color used when no rule in {@link #stateColors()} matches.
+     *
+     * @throws IllegalStateException if {@link #kind()} is not {@link Kind#STATEFUL_SOLID}
+     */
     public int fallbackColor() {
         if (kind != Kind.STATEFUL_SOLID) throw new IllegalStateException("not a stateful fill");
         return color;
@@ -89,7 +117,9 @@ public final class FillSpec {
     public float startY() { return startY; }
     public float endX() { return endX; }
     public float endY() { return endY; }
+    /** Returns a defensive copy of gradient stop colors (empty for non-gradient fills). */
     public int[] colors() { return colors.clone(); }
+    /** Returns a defensive copy of gradient stop positions in {@code [0, 1]} (empty for non-gradient fills). */
     public float[] stops() { return stops.clone(); }
     @Override public boolean equals(Object other) {
         if (this == other) return true;

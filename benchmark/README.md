@@ -10,7 +10,15 @@ all 256 states, and a zero terminator; preflight compares every table answer
 against the direct matcher. It does not establish correctness for all rules,
 arbitrary domains, or concurrent lifecycle behavior.
 
-Run in PowerShell with JDK 17:
+Run on Linux/macOS with JDK 17 (also compiled in CI via `--compile-only`):
+
+```bash
+bash benchmark/run-probes.sh --compile-only
+bash benchmark/run-probes.sh --probe pilot --forks 5
+# Other probes: flightcache-alloc | flightcache-hit | flightcache-retention | model | state-matcher | binding | all
+```
+
+Or run in PowerShell on Windows with JDK 17:
 
 ```powershell
 ./benchmark/run-pilot.ps1

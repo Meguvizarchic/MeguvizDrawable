@@ -12,7 +12,17 @@ import io.github.jichuo1.meguviz.drawable.model.StateSpec;
 import io.github.jichuo1.meguviz.drawable.model.StateColorList;
 import java.util.Arrays;
 
-/** Direct state matching; no assumptions are made about the number or magnitude of IDs. */
+/**
+ * Ordered state matching for {@link StateSpec} and {@link StateColorList} with no assumptions about
+ * the number or magnitude of state IDs.
+ *
+ * <p>Use {@link #matches(StateSpec, int[])} and {@link #matchIndex(StateColorList, int[])} for
+ * one-off direct checks. For repeated lookups against the same rule list, hold a compiled
+ * {@link PreparedMatcher} from {@link #prepare(StateColorList)} (3-tier {@code O(state.length)}
+ * dispatch: compact {@code short[]} lookup table, 64-bit bitmask evaluator for wide/over-budget
+ * rule sets up to 64 distinct IDs, or direct fallback), or let {@code RecipeDrawable} acquire a
+ * shared table lazily via {@link StateMatcherCache#shared()}.</p>
+ */
 public final class StateMatcher {
     /**
      * Distinct condition IDs at or below this count are compiled into a lookup table.
@@ -210,53 +220,22 @@ public final class StateMatcher {
             int distinct = count <= MAX_TABLE_RULES ? collectDistinctIds(rules, idList, MAX_TABLE_IDS) : MAX_TABLE_IDS + 1;
             if (count <= MAX_TABLE_RULES && distinct <= MAX_TABLE_IDS
                     && ((1L << distinct) * count) <= MAX_PREPARATION_OPERATIONS) {
-                // Build compact short[] table.
-                short[] builtTable = buildTable(rules, idList, distinct);
-                this.table = builtTable;
+                TableInit init = initTableMode(rules, idList, distinct);
+                this.table = init.table;
                 this.distinctCount = distinct;
+                this.mode = init.mode;
+                this.id0 = init.id0;
+                this.id1 = init.id1;
+                this.hashMult = init.hashMult;
+                this.hashShift = init.hashShift;
+                this.hashKeys = init.hashKeys;
+                this.hashMasks = init.hashMasks;
+                this.hashBitPos = null;
                 this.longRelevant = null;
                 this.longExpected = null;
                 this.longRuleIndices = null;
                 this.rules = null;
-                this.constResult = builtTable[0];
-                if (distinct == 0) {
-                    this.mode = MODE_TABLE_CONST;
-                    this.id0 = 0;
-                    this.id1 = 0;
-                    this.hashMult = 0;
-                    this.hashShift = 0;
-                    this.hashKeys = null;
-                    this.hashMasks = null;
-                    this.hashBitPos = null;
-                } else if (distinct == 1) {
-                    this.mode = MODE_TABLE_1;
-                    this.id0 = idList[0];
-                    this.id1 = 0;
-                    this.hashMult = 0;
-                    this.hashShift = 0;
-                    this.hashKeys = null;
-                    this.hashMasks = null;
-                    this.hashBitPos = null;
-                } else if (distinct == 2) {
-                    this.mode = MODE_TABLE_2;
-                    this.id0 = idList[0];
-                    this.id1 = idList[1];
-                    this.hashMult = 0;
-                    this.hashShift = 0;
-                    this.hashKeys = null;
-                    this.hashMasks = null;
-                    this.hashBitPos = null;
-                } else {
-                    HashSpec spec = buildHash16(idList, distinct);
-                    this.mode = spec.perfect ? MODE_TABLE_PERFECT : MODE_TABLE_PROBE;
-                    this.id0 = 0;
-                    this.id1 = 0;
-                    this.hashMult = spec.mult;
-                    this.hashShift = spec.shift;
-                    this.hashKeys = spec.keys;
-                    this.hashMasks = spec.masks;
-                    this.hashBitPos = null;
-                }
+                this.constResult = init.table[0];
                 return;
             }
 
@@ -326,52 +305,61 @@ public final class StateMatcher {
 
         /** Pre-validated table constructor used by {@link StateMatcherCache} to avoid scanning IDs twice. */
         private PreparedMatcher(StateColorList rules, int[] idList, int distinct) {
-            short[] builtTable = buildTable(rules, idList, distinct);
-            this.table = builtTable;
+            TableInit init = initTableMode(rules, idList, distinct);
+            this.table = init.table;
             this.distinctCount = distinct;
+            this.mode = init.mode;
+            this.id0 = init.id0;
+            this.id1 = init.id1;
+            this.hashMult = init.hashMult;
+            this.hashShift = init.hashShift;
+            this.hashKeys = init.hashKeys;
+            this.hashMasks = init.hashMasks;
+            this.hashBitPos = null;
             this.longRelevant = null;
             this.longExpected = null;
             this.longRuleIndices = null;
             this.rules = null;
-            this.constResult = builtTable[0];
-            if (distinct == 0) {
-                this.mode = MODE_TABLE_CONST;
-                this.id0 = 0;
-                this.id1 = 0;
-                this.hashMult = 0;
-                this.hashShift = 0;
-                this.hashKeys = null;
-                this.hashMasks = null;
-                this.hashBitPos = null;
-            } else if (distinct == 1) {
-                this.mode = MODE_TABLE_1;
-                this.id0 = idList[0];
-                this.id1 = 0;
-                this.hashMult = 0;
-                this.hashShift = 0;
-                this.hashKeys = null;
-                this.hashMasks = null;
-                this.hashBitPos = null;
-            } else if (distinct == 2) {
-                this.mode = MODE_TABLE_2;
-                this.id0 = idList[0];
-                this.id1 = idList[1];
-                this.hashMult = 0;
-                this.hashShift = 0;
-                this.hashKeys = null;
-                this.hashMasks = null;
-                this.hashBitPos = null;
-            } else {
-                HashSpec spec = buildHash16(idList, distinct);
-                this.mode = spec.perfect ? MODE_TABLE_PERFECT : MODE_TABLE_PROBE;
-                this.id0 = 0;
-                this.id1 = 0;
-                this.hashMult = spec.mult;
-                this.hashShift = spec.shift;
-                this.hashKeys = spec.keys;
-                this.hashMasks = spec.masks;
-                this.hashBitPos = null;
+            this.constResult = init.table[0];
+        }
+
+        private static final class TableInit {
+            final short[] table;
+            final int mode;
+            final int id0;
+            final int id1;
+            final int hashMult;
+            final int hashShift;
+            final int[] hashKeys;
+            final char[] hashMasks;
+
+            TableInit(short[] table, int mode, int id0, int id1, int hashMult, int hashShift,
+                    int[] hashKeys, char[] hashMasks) {
+                this.table = table;
+                this.mode = mode;
+                this.id0 = id0;
+                this.id1 = id1;
+                this.hashMult = hashMult;
+                this.hashShift = hashShift;
+                this.hashKeys = hashKeys;
+                this.hashMasks = hashMasks;
             }
+        }
+
+        private static TableInit initTableMode(StateColorList rules, int[] idList, int distinct) {
+            short[] builtTable = buildTable(rules, idList, distinct);
+            if (distinct == 0) {
+                return new TableInit(builtTable, MODE_TABLE_CONST, 0, 0, 0, 0, null, null);
+            }
+            if (distinct == 1) {
+                return new TableInit(builtTable, MODE_TABLE_1, idList[0], 0, 0, 0, null, null);
+            }
+            if (distinct == 2) {
+                return new TableInit(builtTable, MODE_TABLE_2, idList[0], idList[1], 0, 0, null, null);
+            }
+            HashSpec spec = buildHash16(idList, distinct);
+            return new TableInit(builtTable, spec.perfect ? MODE_TABLE_PERFECT : MODE_TABLE_PROBE,
+                    0, 0, spec.mult, spec.shift, spec.keys, spec.masks);
         }
 
         private static short[] buildTable(StateColorList rules, int[] ids, int distinct) {
@@ -458,11 +446,12 @@ public final class StateMatcher {
             int count = rules.size();
             int[] ids = new int[MAX_BITMASK_IDS];
             int distinct = 0;
-            // Pass 1: filter contradictory rules and stop at the first wildcard while collecting
-            // only IDs referenced by reachable, non-contradictory rules.
-            long[] reqBuf = new long[count];
-            long[] forbBuf = new long[count];
-            int[] idxBuf = new int[count];
+            // Grow live-rule buffers on demand so huge rule lists that hit >64 distinct IDs or an
+            // early wildcard do not preallocate O(count) arrays only to discard them.
+            int initialCap = count < 64 ? count : 64;
+            long[] reqBuf = new long[initialCap];
+            long[] forbBuf = new long[initialCap];
+            int[] idxBuf = new int[initialCap];
             int liveCount = 0;
             for (int i = 0; i < count; i++) {
                 StateSpec spec = rules.specAt(i);
@@ -493,6 +482,12 @@ public final class StateMatcher {
                     } else {
                         forbidden |= mask;
                     }
+                }
+                if (liveCount == reqBuf.length) {
+                    int doubled = reqBuf.length <= (count >>> 1) ? (reqBuf.length << 1) : count;
+                    reqBuf = Arrays.copyOf(reqBuf, doubled);
+                    forbBuf = Arrays.copyOf(forbBuf, doubled);
+                    idxBuf = Arrays.copyOf(idxBuf, doubled);
                 }
                 reqBuf[liveCount] = required;
                 forbBuf[liveCount] = forbidden;

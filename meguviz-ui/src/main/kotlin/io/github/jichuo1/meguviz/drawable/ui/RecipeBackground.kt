@@ -34,16 +34,17 @@ public const val BACKGROUND_PROPERTY: String = "background"
  * does, using the drawable ownership rules:
  * - an equal recipe is skipped by the property binding, and a repeated write of the same recipe at
  *   the same density keeps the installed drawable instead of building another; once the View's
- *   density differs from the last write, an equal recipe is no longer skipped, so the next submit
- *   rebuilds the drawable for the new density;
+ *   `densityDpi` or float `density` differs from the last successful write, an equal recipe is no
+ *   longer skipped, so the next submit rebuilds the drawable for the new density;
  * - if business code replaces the background, the next write neither overwrites it nor pretends it
  *   still owns it: [isOwned] turns false until [reclaim] is called;
  * - releasing the View, rebinding it, or closing the session closes this object, which clears the
  *   background only if it is still the one installed here.
  *
- * Binding is the act of claiming the property: the first write replaces whatever background the View
- * has, the way a MeguvizUI property write always does. Owner (main) thread only, like the rest of
- * MeguvizUI.
+ * Registers [BACKGROUND_PROPERTY] (`"background"`) exclusively on the [UiSession] node, so conflicts
+ * with another background owner (such as `LumenUiBridge`) fail fast; coexists cleanly with
+ * [bindRecipeForeground] (`"foreground"`) on the same View. Never store a [RecipeBackground] as a
+ * value in a `WeakHashMap<View, ...>`. Owner (main) thread only, like the rest of MeguvizUI.
  */
 public class RecipeBackground private constructor(
     private val binding: PropertyBinding<*, DrawingRecipe>,
@@ -69,7 +70,7 @@ public class RecipeBackground private constructor(
         var written: Boolean = false
         var lost: Boolean = false
         var reclaim: Boolean = false
-        /** Packed (densityDpi, floatToRawIntBits(density)) of the last write; 0L before the first one. */
+        /** Packed (densityDpi, floatToRawIntBits(density)) of the last successful write. */
         private var writtenDensityKey: Long = 0L
         private var pendingRecipe: DrawingRecipe? = null
         private var pendingDensity: Float = 1f
@@ -79,7 +80,7 @@ public class RecipeBackground private constructor(
 
         private fun currentDensityKey(): Long {
             val metrics = view.resources.displayMetrics
-            return packDensity(metrics.densityDpi, metrics.density)
+            return packRecipeDensityKey(metrics.densityDpi, metrics.density)
         }
 
         /**
@@ -88,24 +89,37 @@ public class RecipeBackground private constructor(
          * the revision check there would never run.
          */
         fun densityUnchanged(): Boolean =
-            writtenDensityKey != 0L && writtenDensityKey == currentDensityKey()
+            written && writtenDensityKey == currentDensityKey()
 
         fun write(recipe: DrawingRecipe) {
             val metrics = view.resources.displayMetrics
             val density = metrics.density
             // A density or densityDpi change produces a new revision, rebuilding the drawable.
-            val revision = packDensity(metrics.densityDpi, density)
-            writtenDensityKey = revision
+            val revision = packRecipeDensityKey(metrics.densityDpi, density)
             if (reclaim) {
+                val created = RecipeDrawable(recipe, density)
+                val tookOver = slot.takeOver(created, recipe, revision)
                 reclaim = false
-                val tookOver = slot.takeOver(RecipeDrawable(recipe, density), recipe, revision)
                 lost = !tookOver
-                if (tookOver) written = true
+                if (tookOver) {
+                    written = true
+                    writtenDensityKey = revision
+                }
             } else if (!written) {
                 val result = ensureWithReusableFactory(view.background, recipe, revision, density)
-                if (result == SlotBinding.Ensure.NOT_OWNED) lost = true else written = true
-            } else if (ensureWithReusableFactory(null, recipe, revision, density) == SlotBinding.Ensure.NOT_OWNED) {
-                lost = true
+                if (result == SlotBinding.Ensure.NOT_OWNED) {
+                    lost = true
+                } else {
+                    written = true
+                    writtenDensityKey = revision
+                }
+            } else {
+                val result = ensureWithReusableFactory(null, recipe, revision, density)
+                if (result == SlotBinding.Ensure.NOT_OWNED) {
+                    lost = true
+                } else {
+                    writtenDensityKey = revision
+                }
             }
         }
 
@@ -125,11 +139,6 @@ public class RecipeBackground private constructor(
         }
 
         fun owned(): Boolean = !lost && (!written || slot.isOwned)
-
-        private companion object {
-            fun packDensity(densityDpi: Int, density: Float): Long =
-                (densityDpi.toLong() shl 32) or (java.lang.Float.floatToRawIntBits(density).toLong() and 0xFFFFFFFFL)
-        }
     }
 
     /** Hands the recipe to MeguvizUI's scheduler; the write happens in a frame if the binding is still valid. */
@@ -154,22 +163,29 @@ public class RecipeBackground private constructor(
      */
     public fun reclaim() {
         check(writer.written || writer.lost) { "nothing was installed yet" }
-        writer.reclaim = true
-        // Writes made while the host owned the background still updated the binding's cache;
-        // without this, resubmitting that same recipe would be skipped and never take the slot back.
+        // Invalidate first so a closed binding throws before mutating writer.reclaim; also ensures
+        // resubmitting the last recipe submitted while the host owned the background is not skipped.
         binding.invalidate()
+        writer.reclaim = true
     }
 
     override fun close() {
+        var failure: Throwable? = null
         try {
             binding.close()
-        } finally {
-            if (scope != null) scope.close() else releaseSlot?.invoke()
+        } catch (error: Throwable) {
+            failure = error
         }
+        try {
+            if (scope != null) scope.close() else releaseSlot?.invoke()
+        } catch (cleanup: Throwable) {
+            failure = combineRecipeFailure(failure, cleanup)
+        }
+        if (failure != null) throw failure
     }
 }
 
-private class SlotRelease(private var slot: SlotBinding<Drawable>?) : () -> Unit {
+internal class SlotRelease(private var slot: SlotBinding<Drawable>?) : () -> Unit {
     override fun invoke() {
         val current = slot ?: return
         slot = null
@@ -177,7 +193,24 @@ private class SlotRelease(private var slot: SlotBinding<Drawable>?) : () -> Unit
     }
 }
 
-private val RECIPE_EQUIVALENT: (DrawingRecipe, DrawingRecipe) -> Boolean = { previous, next -> previous == next }
+internal val RECIPE_EQUIVALENT: (DrawingRecipe, DrawingRecipe) -> Boolean = { previous, next -> previous == next }
+
+internal fun packRecipeDensityKey(densityDpi: Int, density: Float): Long =
+    (densityDpi.toLong() shl 32) or (java.lang.Float.floatToRawIntBits(density).toLong() and 0xFFFFFFFFL)
+
+private fun isFatalRecipeError(error: Throwable): Boolean =
+    error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+internal fun combineRecipeFailure(first: Throwable?, next: Throwable): Throwable {
+    if (first == null) return next
+    if (first === next) return first
+    if ((next is Error && first !is Error) || (isFatalRecipeError(next) && !isFatalRecipeError(first))) {
+        next.addSuppressed(first)
+        return next
+    }
+    first.addSuppressed(next)
+    return first
+}
 
 /**
  * Binds a [RecipeBackground] to the View behind [ref].
@@ -215,17 +248,17 @@ public fun <V : View> UiSession.bindRecipeBackground(
         onRelease(ref, releaseSlot)
         return RecipeBackground(bound, releaseSlot, writer)
     } catch (failure: Throwable) {
+        var primary = failure
         try {
             binding?.close()
         } catch (cleanup: Throwable) {
-            if (cleanup !== failure) failure.addSuppressed(cleanup)
-        } finally {
-            try {
-                releaseSlot.invoke()
-            } catch (cleanup: Throwable) {
-                if (cleanup !== failure) failure.addSuppressed(cleanup)
-            }
+            primary = combineRecipeFailure(primary, cleanup)
         }
-        throw failure
+        try {
+            releaseSlot.invoke()
+        } catch (cleanup: Throwable) {
+            primary = combineRecipeFailure(primary, cleanup)
+        }
+        throw primary
     }
 }

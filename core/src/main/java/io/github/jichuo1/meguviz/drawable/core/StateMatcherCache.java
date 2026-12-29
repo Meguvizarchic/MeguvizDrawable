@@ -56,12 +56,19 @@ public final class StateMatcherCache {
     }
 
     /**
-     * Returns a compiled matcher for {@code rules}, or {@code null} when the rules are not worth
-     * compiling (too many distinct IDs, over the preparation budget, or the resulting table would
-     * exceed the remaining weight). {@code null} means: keep using direct matching.
+     * Returns a cached {@code short[]}-table {@link StateMatcher.PreparedMatcher} for
+     * {@code rules}, or {@code null} when the rules exceed the table budget (more than 16 distinct
+     * IDs, more than 32,767 rules, over the preparation budget, or exceeding the weight allowance).
+     *
+     * <p>Call once per drawable/owner initialization, never per frame or per query. When this
+     * returns {@code null}, keep using {@link StateMatcher#matchIndex} or hold a standalone
+     * {@link StateMatcher#prepare(StateColorList)} instance (which uses the 64-bit bitmask
+     * evaluator for up to 64 distinct IDs without entering this cache).</p>
      */
     public StateMatcher.PreparedMatcher acquire(StateColorList rules) {
         if (rules == null) throw new NullPointerException("rules");
+        int count = rules.size();
+        if (count > StateMatcher.MAX_TABLE_RULES) return null;
         Key key = new Key(rules);
 
         synchronized (this) {
@@ -71,8 +78,6 @@ public final class StateMatcherCache {
 
         // Reject before building: a table that would be refused must not pay the preparation cost
         // (K=16/R=64 extrapolates to a few ms). Reuse the collected IDs directly when building.
-        int count = rules.size();
-        if (count > StateMatcher.MAX_TABLE_RULES) return null;
         int[] idBuf = new int[StateMatcher.MAX_TABLE_IDS];
         int distinct = StateMatcher.collectDistinctIds(rules, idBuf, StateMatcher.MAX_TABLE_IDS);
         if (distinct > StateMatcher.MAX_TABLE_IDS) return null; // the matcher itself would not build a table

@@ -6,12 +6,12 @@ composite build is used. The version is a local candidate, not a release.
 
 From the repository root, first publish both candidate modules to staging,
 then run the independent consumer using `-p fixtures/consumer`. With JDK 17,
-Gradle 9.8.2, Android SDK 37 and the necessary cached build tools:
+Gradle 9.9.4, Android SDK 37 and the necessary cached build tools:
 
-```text
-gradlew --offline -Pmeguviz.profile=android :core:publishCandidatePublicationToStagingRepository :android:publishCandidatePublicationToStagingRepository
-gradlew --offline -p fixtures/consumer :app:verifyCandidateResolution :app:assembleRelease
-gradlew --offline -p fixtures/consumer -Pconsumer.metadata=pom :app:verifyCandidateResolution :app:assembleRelease
+```bash
+bash gradlew --offline -Pmeguviz.profile=android :core:publishCandidatePublicationToStagingRepository :android:publishCandidatePublicationToStagingRepository
+bash gradlew --offline -p fixtures/consumer :app:verifyCandidateResolution :app:assembleRelease
+bash gradlew --offline -p fixtures/consumer -Pconsumer.metadata=pom :app:verifyCandidateResolution :app:assembleRelease
 ```
 
 The last run intentionally ignores Gradle metadata redirection and consumes

@@ -1,10 +1,12 @@
-# 联合改进第一轮审计（2026-11-08）
+# 联合改进第一轮审计（2026-11-08，历史归档）
+
+> **历史归档说明**：本文保留为 `2026-11-08` 审计快照（当时基于 `perf/joint-r1` / Gradle `9.8.2`）。后续演进中，`D-05` 现已通过 `main` 新增的 opt-in `RecipeRipples` 提供凸形轮廓与水波纹方案（同时继续保持 `RecipeDrawable.getOutline()` 的 `1.0.0` 空轮廓契约，见 [QUICKSTART.md](QUICKSTART.md)），`D-06` 的非绘制热路径分配已在 `RecipeDrawable` 惰性 `strokePaint`/`roundedPath`、uniform 零数组圆角与着色器缓存中基本消除（见 [PERFORMANCE_GUIDE.md](PERFORMANCE_GUIDE.md)）。当前模块状态与工具链请以 [STATUS.md](STATUS.md) 为准。
 
 范围：分支 `perf/joint-r1`（基于 `origin/main` `b087b3f`）上的 `core`、`android`、`compose`、`meguviz-ui`、`lumen`、`meguviz-android` 源码与 `docs/`。方法：逐文件源码审查、`javac` 编译运行宿主合同、宿主 JVM 探针及最小复现程序。
 
 ## 基线校验命令
 
-| 命令（JDK `21.0.12.1`，Gradle Wrapper `9.8.2`，`--offline --no-daemon --max-workers=2`） | 当时结果 |
+| 命令（当时环境：JDK `21.0.12.1`，Gradle Wrapper `9.8.2`，`--offline --no-daemon --max-workers=2`） | 当时结果 |
 | --- | --- |
 | 新克隆直接执行 `./gradlew ...` | 退出码 `126`：`gradlew` 权限为 `100644`（`D-09`，已于 `d6e2335` 修复） |
 | `bash ./gradlew -Pmeguviz.profile=android check` | 通过：`CoreContractTest` 默认 `148` 项，Android 编译与 Lint 通过 |

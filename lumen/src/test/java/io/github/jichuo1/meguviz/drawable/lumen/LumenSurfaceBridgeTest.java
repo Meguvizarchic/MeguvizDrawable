@@ -215,6 +215,60 @@ public final class LumenSurfaceBridgeTest {
         bridge.close();
     }
 
+    @Test public void enhancementFailureAfterOptionsBackgroundSwapDoesNotFalseTriggerLost() {
+        BindingScope scope = boundScope();
+        FakeSurfaceBackend backend = new FakeSurfaceBackend();
+        LumenSurfaceBridge bridge = new LumenSurfaceBridge(scope, backend, false);
+        LumenSurfaceOptions initial = new LumenSurfaceOptions();
+        LumenSurfaceEnhancements enh = new LumenSurfaceEnhancements();
+        Registration reg = bridge.bindInternal("surface", null, initial, null, dummySource(), enh);
+
+        LumenSurfaceOptions second = LumenSurfacePresets.staticPanel();
+        LumenSurfaceEnhancements enh2 = enh.copy(
+                enh.getGeometry(),
+                enh.getProgressiveBlur(),
+                enh.getPress(),
+                new LumenSurfaceLightOptions(true, 215f, 0.65f, 1f, 0.8f, 18f, 2f, true, 0.25f, 120L),
+                enh.getMaterial(),
+                enh.getQuality(),
+                enh.getDebug());
+        backend.swapBackgroundOnUpdate = true;
+        backend.lastBinding.failUpdateEnhancements = new IllegalStateException("enh-boom");
+        try {
+            reg.update(second, enh2);
+            fail("enhancement update failure must propagate");
+        } catch (IllegalStateException expected) {
+            assertEquals("enh-boom", expected.getMessage());
+        }
+        assertEquals("installed background must have refreshed before updateEnhancements threw",
+                Registration.Status.BOUND, reg.status());
+
+        backend.lastBinding.failUpdateEnhancements = null;
+        assertEquals(UpdateResult.UPDATED, reg.refresh());
+        assertEquals(Registration.Status.BOUND, reg.status());
+        bridge.close();
+    }
+
+    @Test public void accumulatePromotesFatalErrorOverNonFatalErrorAndCloseClearsTargets() throws Exception {
+        AssertionError nonFatal = new AssertionError("assertion");
+        LinkageError fatal = new LinkageError("fatal");
+        Throwable combined = LumenSurfaceBridge.accumulate(nonFatal, fatal);
+        assertSame("fatal Error must be promoted over non-fatal AssertionError", fatal, combined);
+        assertEquals(1, combined.getSuppressed().length);
+        assertSame(nonFatal, combined.getSuppressed()[0]);
+        assertSame(nonFatal, LumenSurfaceBridge.accumulate(nonFatal, nonFatal));
+
+        BindingScope scope = boundScope();
+        FakeSurfaceBackend backend = new FakeSurfaceBackend();
+        LumenSurfaceBridge bridge = new LumenSurfaceBridge(scope, backend, false);
+        Registration reg = bridge.bindInternal("s", null, new LumenSurfaceOptions(), null, dummySource(), null);
+        reg.close();
+        java.lang.reflect.Field csField = Registration.class.getDeclaredField("contentSource");
+        csField.setAccessible(true);
+        assertNull("closing registration must release contentSource reference", csField.get(reg));
+        bridge.close();
+    }
+
     private static final class FakeSurfaceBackend implements LumenSurfaceBridge.SurfaceBackend {
         boolean closed;
         boolean attached = true;
@@ -273,6 +327,7 @@ public final class LumenSurfaceBridgeTest {
         boolean closed;
         int optionUpdates;
         int enhancementUpdates;
+        Throwable failUpdateEnhancements;
         Throwable failClose;
 
         FakeBoundSurface(FakeSurfaceBackend backend) { this.backend = backend; }
@@ -282,7 +337,11 @@ public final class LumenSurfaceBridgeTest {
             optionUpdates++;
             if (backend.swapBackgroundOnUpdate) backend.currentBackground = new Object();
         }
-        @Override public void updateEnhancements(LumenSurfaceEnhancements enhancements) { enhancementUpdates++; }
+        @Override public void updateEnhancements(LumenSurfaceEnhancements enhancements) {
+            enhancementUpdates++;
+            if (failUpdateEnhancements instanceof RuntimeException) throw (RuntimeException) failUpdateEnhancements;
+            if (failUpdateEnhancements instanceof Error) throw (Error) failUpdateEnhancements;
+        }
         @Override public void close() {
             closed = true;
             bound = false;

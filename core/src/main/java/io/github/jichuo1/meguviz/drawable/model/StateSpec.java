@@ -10,12 +10,26 @@ package io.github.jichuo1.meguviz.drawable.model;
 
 import java.util.Arrays;
 
-/** An immutable ordered state specification using positive and negative state IDs. */
+/**
+ * An immutable ordered state specification using positive and negative state attribute IDs.
+ *
+ * <p>Positive values require the state ID to be present, negative values require its absolute value
+ * to be absent, and {@code 0} terminates matching early (an empty spec matches every state).
+ * {@link Integer#MIN_VALUE} is rejected because its negation overflows. Note that any trailing
+ * elements after a {@code 0} terminator are ignored during matching but still participate in
+ * {@link #equals(Object)} and {@link #hashCode()}.</p>
+ */
 public final class StateSpec {
     private final int[] conditions;
     /** Lazily cached {@link #hashCode()}; 0 means not computed yet (the String idiom, benign race). */
     private int hash;
 
+    /**
+     * Creates an immutable specification defensively copying {@code conditions}.
+     *
+     * @throws NullPointerException if {@code conditions} is null
+     * @throws IllegalArgumentException if any condition before the first {@code 0} is {@link Integer#MIN_VALUE}
+     */
     public StateSpec(int... conditions) {
         if (conditions == null) {
             throw new NullPointerException("conditions");
@@ -31,7 +45,7 @@ public final class StateSpec {
         }
     }
 
-    /** Returns a copy, including any values following the zero terminator. */
+    /** Returns a defensive copy, including any values following the zero terminator. */
     public int[] conditions() {
         return conditions.clone();
     }

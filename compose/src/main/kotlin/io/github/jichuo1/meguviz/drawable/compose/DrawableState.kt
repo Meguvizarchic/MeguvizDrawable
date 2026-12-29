@@ -26,7 +26,11 @@ public class DrawableState(
     public val checked: Boolean = false,
     public val activated: Boolean = false,
 ) {
-    /** A fresh array on every call; callers must not share it. */
+    /**
+     * Returns a freshly sized Android drawable state array containing only the enabled flags
+     * (allocated once to exact length). Callers must not mutate or share the returned array across
+     * owners.
+     */
     public val stateSet: IntArray
         get() {
             // Both passes must list the same flags in the same order: count sizes the array,

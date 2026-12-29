@@ -56,4 +56,18 @@ public class RecipeForegroundUnitTest {
             slot.ensure(null, "k", 0L) { throw AssertionError("closed slot must not invoke factory") },
         )
     }
+
+    @Test
+    public fun combineRecipeFailureGuardsSelfSuppressionAndPromotesFatalError() {
+        val same = IllegalStateException("same")
+        assertEquals(same, combineRecipeFailure(same, same))
+
+        val nonFatal = AssertionError("assertion")
+        val fatal = LinkageError("fatal")
+        val combined = combineRecipeFailure(nonFatal, fatal)
+        assertEquals(fatal, combined)
+        assertEquals(1, combined.suppressed.size)
+        assertEquals(nonFatal, combined.suppressed[0])
+        assertEquals(packRecipeDensityKey(420, 2.625f), packForegroundDensityKey(420, 2.625f))
+    }
 }

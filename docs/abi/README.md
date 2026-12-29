@@ -46,7 +46,12 @@ round and was not re-dumped (its staging publish needs Dokka, unavailable offlin
 
 `tools/check_abi_superset.py <published dump> <fresh dump>` fails when a fresh build lost a class, a
 public/protected member, a supertype, or became `final`/`abstract` compared with a published release's
-dump (`1.0.0/*-api.txt` are taken from the artifacts on Maven Central). CI runs it for core and the
-Android library after dumping the freshly built artifacts, so the baselines are no longer only
-snapshots that somebody has to diff by hand. Reviewed removals go in a file passed with `--allowed`,
-one `<class> :: <member line>` per line. It checks the Java-level ABI only, not behaviour.
+dump (`1.0.0/*-api.txt` are taken from the artifacts on Maven Central; `1.2.0/core-api.txt` captures
+the `1.2.0` core surface). CI runs it for core and the Android library after dumping the freshly built
+artifacts, and release verification checks every module against `1.0.0/*-api.txt` plus `:core` against
+`1.2.0/core-api.txt`. All public APIs added on `main` after `1.2.0` (`DrawingRecipe.of(shape, fill,
+stroke)`, `ShapeSpec.uniformRadius`/`radiusAt`, `CornerRadii.normalizeInto`, `FlightCache.clear`/
+`trimToWeight`, `RecipeRipples`, `ViewSlots.setBackgroundPreservingPadding`, `RecipeForeground`/
+`bindRecipeForeground`, `LumenSurfaceBridge.bindSource`/enhancements, and `LumenPrismBridge`) are
+strictly additive supersets. Reviewed removals go in a file passed with `--allowed`, one
+`<class> :: <member line>` per line. It checks the Java-level ABI only, not behaviour.

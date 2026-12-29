@@ -16,9 +16,12 @@ import androidx.compose.ui.platform.LocalDensity
 import io.github.jichuo1.meguviz.drawable.model.DrawingRecipe
 
 /**
- * Remembers a [RecipePainter] for [recipe] at the current density. A different recipe (by value),
- * density or [mirrorInRtl] creates a new painter and releases the previous one when the composition
- * forgets it; [state] changes update the existing painter.
+ * Remembers a [RecipePainter] for [recipe] at the current [LocalDensity].
+ *
+ * A different [recipe] (by value), display density, or [mirrorInRtl] creates a new painter and
+ * closes the previous one when the composition forgets it; [state] changes update the existing
+ * painter in place without recreating the underlying [RecipeDrawable]. Pair with
+ * `Modifier.paint(painter, contentScale = ContentScale.FillBounds)` for View-like fill bounds.
  */
 @Composable
 public fun rememberRecipePainter(
