@@ -41,8 +41,16 @@ public final class ShapeProviderConformance {
             throw new IllegalArgumentException("between 1 and " + MAX_REQUESTS + " requests required");
         }
         List<String> failures = new ArrayList<String>();
-        if (factory.create() == null) {
-            failures.add("factory returned null");
+        try {
+            if (factory.create() == null) {
+                failures.add("factory returned null");
+                return failures;
+            }
+        } catch (RuntimeException failure) {
+            failures.add("factory threw " + failure.getClass().getSimpleName() + ": " + failure.getMessage());
+            return failures;
+        } catch (Error failure) {
+            failures.add("factory threw " + failure.getClass().getSimpleName() + ": " + failure.getMessage());
             return failures;
         }
 
@@ -80,11 +88,13 @@ public final class ShapeProviderConformance {
             try {
                 thread.join(THREAD_TIMEOUT_MILLIS);
             } catch (InterruptedException interrupted) {
+                thread.interrupt();
                 Thread.currentThread().interrupt();
                 failures.add(label + "interrupted while checking thread independence");
                 return failures;
             }
             if (thread.isAlive()) {
+                thread.interrupt();
                 failures.add(label + "provider did not finish on another thread within " + THREAD_TIMEOUT_MILLIS + " ms");
                 return failures;
             }

@@ -497,4 +497,170 @@ public final class MeguvizBindingTest {
             assertEquals("lifecycle", expected.getMessage());
         }
     }
+
+    @Test public void densityFallsBackToOneWhenDpiIsNotPositive() {
+        resources.update(snapshot(0));
+        assertEquals(1f, binding.density(), 0f);
+        resources.update(snapshot(-160));
+        assertEquals(1f, binding.density(), 0f);
+        resources.update(snapshot(320));
+        assertEquals(2f, binding.density(), 0f);
+    }
+
+    @Test public void beginWithClosedMailboxDoesNotAdvanceDrawableScope() {
+        activate();
+        MeguvizBinding.Request earlier = binding.begin("a");
+        mailbox.close();
+        try {
+            binding.begin("new-key");
+            fail("closed mailbox cannot allocate a new slot");
+        } catch (IllegalStateException expected) {
+            // rejected before advancing scope
+        }
+        Res stillValid = res("still-valid");
+        assertEquals(UpdateResult.COMMITTED, binding.commit(earlier, stillValid, ACCEPT, RELEASE));
+        assertEquals(0, stillValid.released);
+    }
+
+    @Test public void listenerOnResultFailureAfterCommitDoesNotTriggerOnFailure() {
+        activate();
+        MeguvizBinding.Request request = binding.begin("a");
+        Res committed = res("committed");
+        final int[] failures = {0};
+        binding.post(request, committed, ACCEPT, RELEASE, new MeguvizBinding.Listener() {
+            @Override public void onResult(UpdateResult result) {
+                assertEquals(UpdateResult.COMMITTED, result);
+                throw new IllegalStateException("listener-boom");
+            }
+            @Override public void onFailure(Throwable failure) { failures[0]++; }
+        });
+        dispatcher.drain();
+        driver.frame();
+        assertEquals("onResult throw must not trigger onFailure for a committed result", 0, failures[0]);
+        assertEquals("committed result must not be released", 0, committed.released);
+        assertTrue("listener throw propagates to mailbox error sink", sinkError.get() instanceof IllegalStateException);
+        sinkError.set(null);
+    }
+
+    @Test public void rejectedPostingsReuseSingletonInstances() {
+        activate();
+        MeguvizBinding.Request first = binding.begin("a");
+        MeguvizBinding.Request second = binding.begin("b");
+        mailbox.close();
+        Res r1 = res("r1");
+        Res r2 = res("r2");
+        MeguvizBinding.Posting p1 = binding.post(first, r1, ACCEPT, RELEASE, null);
+        MeguvizBinding.Posting p2 = binding.post(second, r2, ACCEPT, RELEASE, null);
+        assertFalse(p1.accepted());
+        assertSame("rejected postings share immutable singletons", p1, p2);
+        assertEquals(1, r1.released);
+        assertEquals(1, r2.released);
+    }
+
+    @Test public void fatalErrorDuringPostedInstallIsNotSwallowedByListener() {
+        activate();
+        MeguvizBinding.Request request = binding.begin("a");
+        Res victim = res("fatal");
+        final int[] listenerCalls = {0};
+        binding.post(request, victim, new BindingScope.Installer<Res>() {
+            @Override public boolean install(Res r) { throw new LinkageError("fatal-linkage"); }
+        }, RELEASE, new MeguvizBinding.Listener() {
+            @Override public void onResult(UpdateResult r) { listenerCalls[0]++; }
+            @Override public void onFailure(Throwable failure) { listenerCalls[0]++; }
+        });
+        dispatcher.drain();
+        boolean propagated = false;
+        try {
+            driver.frame();
+        } catch (LinkageError expected) {
+            propagated = "fatal-linkage".equals(expected.getMessage());
+        }
+        assertTrue("fatal LinkageError must propagate instead of being swallowed", propagated);
+        assertEquals("listener must not swallow fatal Error", 0, listenerCalls[0]);
+        assertEquals("result is still released before fatal Error propagates", 1, victim.released);
+        sinkError.set(null);
+    }
+
+    @Test public void sharedLeaseIsReusedWithinSameEpochAcrossKeysAndRepeatedBegins() {
+        activate();
+        MeguvizBinding.Request firstA = binding.begin("a");
+        io.github.jichuo1.meguviz.android.runtime.core.BindingLease lease = binding.sharedLeaseForTest();
+        assertNotNull(lease);
+        MeguvizBinding.Request secondA = binding.begin("a");
+        MeguvizBinding.Request firstB = binding.begin("b");
+        assertSame("repeated begin in same epoch reuses the shared BindingLease", lease, binding.sharedLeaseForTest());
+        assertSame("same-epoch requests share the same WorkToken", MeguvizBinding.tokenOf(firstA), MeguvizBinding.tokenOf(secondA));
+        assertSame("different keys in same epoch share the same WorkToken", MeguvizBinding.tokenOf(firstA), MeguvizBinding.tokenOf(firstB));
+        assertFalse(lease.isClosed());
+
+        // Per-key staleness and independent keys still work identically with the shared token.
+        Res staleA = res("stale-a");
+        Res freshA = res("fresh-a");
+        Res freshB = res("fresh-b");
+        assertEquals(UpdateResult.STALE, binding.commit(firstA, staleA, ACCEPT, RELEASE));
+        assertEquals(1, staleA.released);
+        assertEquals(UpdateResult.COMMITTED, binding.commit(secondA, freshA, ACCEPT, RELEASE));
+        assertEquals(UpdateResult.COMMITTED, binding.commit(firstB, freshB, ACCEPT, RELEASE));
+        assertEquals(0, freshA.released);
+        assertEquals(0, freshB.released);
+        assertFalse("committing requests must not close the shared lease", lease.isClosed());
+    }
+
+    @Test public void sharedLeaseRotatesAndClosesOldLeaseOnEpochInvalidation() {
+        activate();
+        MeguvizBinding.Request beforeRebind = binding.begin("a");
+        io.github.jichuo1.meguviz.android.runtime.core.BindingLease lease1 = binding.sharedLeaseForTest();
+        lifecycle.rebind();
+        MeguvizBinding.Request afterRebind = binding.begin("a");
+        io.github.jichuo1.meguviz.android.runtime.core.BindingLease lease2 = binding.sharedLeaseForTest();
+        assertTrue("old shared lease is closed when rotated", lease1.isClosed());
+        assertFalse("new shared lease stays open", lease2.isClosed());
+        assertTrue("new epoch gets a distinct WorkToken", MeguvizBinding.tokenOf(beforeRebind) != MeguvizBinding.tokenOf(afterRebind));
+
+        Res stale = res("before-rebind");
+        assertEquals(UpdateResult.STALE, binding.commit(beforeRebind, stale, ACCEPT, RELEASE));
+        assertEquals(1, stale.released);
+
+        // Theme invalidation also rotates and closes the previous shared lease.
+        resources.invalidateTheme();
+        MeguvizBinding.Request afterTheme = binding.begin("a");
+        io.github.jichuo1.meguviz.android.runtime.core.BindingLease lease3 = binding.sharedLeaseForTest();
+        assertTrue(lease2.isClosed());
+        assertFalse(lease3.isClosed());
+        Res staleTheme = res("after-rebind-before-theme");
+        assertEquals(UpdateResult.STALE, binding.commit(afterRebind, staleTheme, ACCEPT, RELEASE));
+        assertEquals(1, staleTheme.released);
+        Res freshTheme = res("after-theme");
+        assertEquals(UpdateResult.COMMITTED, binding.commit(afterTheme, freshTheme, ACCEPT, RELEASE));
+        assertEquals(0, freshTheme.released);
+
+        // Detach + reattach invalidates attach epoch and rotates the shared lease.
+        lifecycle.setAttached(false);
+        lifecycle.setAttached(true);
+        MeguvizBinding.Request afterReattach = binding.begin("a");
+        io.github.jichuo1.meguviz.android.runtime.core.BindingLease lease4 = binding.sharedLeaseForTest();
+        assertTrue(lease3.isClosed());
+        assertFalse(lease4.isClosed());
+        Res freshAttach = res("after-reattach");
+        assertEquals(UpdateResult.COMMITTED, binding.commit(afterReattach, freshAttach, ACCEPT, RELEASE));
+        assertEquals(0, freshAttach.released);
+    }
+
+    @Test public void closingBindingClosesSharedLeaseAndInvalidatesPendingMailboxPosts() {
+        activate();
+        MeguvizBinding.Request queued = binding.begin("a");
+        io.github.jichuo1.meguviz.android.runtime.core.BindingLease lease = binding.sharedLeaseForTest();
+        Res pending = res("pending");
+        MeguvizBinding.Posting posting = binding.post(queued, pending, ACCEPT, RELEASE, null);
+        assertTrue(posting.accepted());
+
+        binding.close();
+        assertTrue("closing MeguvizBinding closes its sharedLease", lease.isClosed());
+        assertNull("sharedLease reference is cleared on close", binding.sharedLeaseForTest());
+
+        // Lifecycle remains open, yet the queued post sees the closed lease token and releases.
+        dispatcher.drain();
+        driver.frame();
+        assertEquals("pending post is released after binding close", 1, pending.released);
+    }
 }

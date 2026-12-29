@@ -83,13 +83,25 @@ public final class BindingScope implements AutoCloseable {
         boolean consumed;
     }
 
+    private static final class ResourceNode {
+        Releasable releasable;
+        ResourceNode prev;
+        ResourceNode next;
+        boolean removed;
+
+        ResourceNode(Releasable releasable) {
+            this.releasable = releasable;
+        }
+    }
+
     private final Thread owner = Thread.currentThread();
     private final long scopeId = NEXT_SCOPE_ID.getAndIncrement();
     private final long ownerEpoch;
     private long environmentVersion;
-    private final Map<String, KeyState> requests = new HashMap<String, KeyState>();
-    private final Set<String> claimedKeys = new HashSet<String>();
-    private List<Releasable> resources = new ArrayList<Releasable>();
+    private Map<String, KeyState> requests;
+    private Set<String> claimedKeys;
+    private ResourceNode resourceHead;
+    private ResourceNode resourceTail;
     private State state = State.CREATED;
     private BindingEnvironment environment;
     private long bindingEpoch;
@@ -138,6 +150,8 @@ public final class BindingScope implements AutoCloseable {
 
     /** BOUND to SUSPENDED and invalidates in-flight results. Returns false if already suspended or closed. */
     public boolean suspend() {
+        checkThread();
+        if (state == State.CLOSED) return false;
         enter();
         try {
             if (state == State.CREATED) throw new IllegalStateException("not bound");
@@ -153,6 +167,8 @@ public final class BindingScope implements AutoCloseable {
     /** SUSPENDED to BOUND with the environment valid at reconnect. Returns false if not suspended. */
     public boolean resume(BindingEnvironment current) {
         if (current == null) throw new NullPointerException("environment");
+        checkThread();
+        if (state == State.CLOSED) return false;
         enter();
         try {
             if (state == State.CREATED) throw new IllegalStateException("not bound");
@@ -172,9 +188,10 @@ public final class BindingScope implements AutoCloseable {
      */
     public boolean updateEnvironment(BindingEnvironment current) {
         if (current == null) throw new NullPointerException("environment");
+        checkThread();
+        if (state == State.CLOSED) return false;
         enter();
         try {
-            if (state == State.CLOSED) return false;
             if (state != State.BOUND) throw new IllegalStateException("update requires a bound scope; resume instead");
             if (current.equals(environment)) return false;
             environment = current;
@@ -191,7 +208,7 @@ public final class BindingScope implements AutoCloseable {
         enter();
         try {
             if (state == State.CLOSED) throw new IllegalStateException("closed");
-            resources.add(resource);
+            appendResource(resource);
             return resource;
         } finally {
             busy = false;
@@ -210,7 +227,7 @@ public final class BindingScope implements AutoCloseable {
             if (state == State.CLOSED) throw new IllegalStateException("closed");
             reserveKey(key);
             final SlotBinding<T> binding = new SlotBinding<T>(slot, this, releaser);
-            resources.add(new Releasable() {
+            appendResource(new Releasable() {
                 @Override public void release() { binding.close(); }
             });
             return binding;
@@ -232,7 +249,7 @@ public final class BindingScope implements AutoCloseable {
             if (state == State.CLOSED) throw new IllegalStateException("closed");
             reserveKey(key);
             final Claim claim = new Claim(key);
-            resources.add(new Releasable() {
+            claim.node = appendResource(new Releasable() {
                 @Override public void release() { claim.releaseFromScope(); }
             });
             return claim;
@@ -244,6 +261,7 @@ public final class BindingScope implements AutoCloseable {
     /** An exclusive reservation made by {@link #claim}. Owner-thread only; closing is idempotent. */
     public final class Claim implements AutoCloseable {
         private final String key;
+        private ResourceNode node;
         private boolean released;
 
         private Claim(String key) { this.key = key; }
@@ -258,6 +276,12 @@ public final class BindingScope implements AutoCloseable {
         @Override public void close() {
             checkThread();
             if (released) return;
+            if (state == State.CLOSED) {
+                // Re-entered from a Releasable during BindingScope.close(): release idempotently
+                // without tripping the busy guard.
+                releaseFromScope();
+                return;
+            }
             enter();
             try {
                 releaseFromScope();
@@ -269,13 +293,58 @@ public final class BindingScope implements AutoCloseable {
         private void releaseFromScope() {
             if (released) return;
             released = true;
-            claimedKeys.remove(key);
+            if (claimedKeys != null) {
+                claimedKeys.remove(key);
+            }
+            ResourceNode current = node;
+            if (current != null) {
+                node = null;
+                if (state == State.CLOSED) {
+                    // BindingScope.close() may still be walking current.prev in reverse order;
+                    // mark removed and drop releasable without severing the prev link.
+                    current.removed = true;
+                    current.releasable = null;
+                } else {
+                    unlinkResource(current);
+                }
+            }
         }
     }
 
+    private ResourceNode appendResource(Releasable resource) {
+        ResourceNode node = new ResourceNode(resource);
+        if (resourceTail == null) {
+            resourceHead = node;
+            resourceTail = node;
+        } else {
+            node.prev = resourceTail;
+            resourceTail.next = node;
+            resourceTail = node;
+        }
+        return node;
+    }
+
+    private void unlinkResource(ResourceNode node) {
+        if (node.removed) return;
+        node.removed = true;
+        ResourceNode prev = node.prev;
+        ResourceNode next = node.next;
+        if (prev != null) prev.next = next;
+        else if (resourceHead == node) resourceHead = next;
+        if (next != null) next.prev = prev;
+        else if (resourceTail == node) resourceTail = prev;
+        node.prev = null;
+        node.next = null;
+        node.releasable = null;
+    }
+
     private void reserveKey(String key) {
-        if (claimedKeys.contains(key)) throw new IllegalArgumentException("key already claimed: " + key);
-        if (claimedKeys.size() >= MAX_SLOTS) throw new IllegalStateException("property budget exceeded");
+        if (claimedKeys == null) {
+            claimedKeys = new HashSet<String>(4);
+        } else {
+            if (claimedKeys.contains(key)) throw new IllegalArgumentException("key already claimed: " + key);
+            if (claimedKeys.size() >= MAX_SLOTS) throw new IllegalStateException("property budget exceeded");
+        }
         claimedKeys.add(key);
     }
 
@@ -285,6 +354,9 @@ public final class BindingScope implements AutoCloseable {
         enter();
         try {
             if (state != State.BOUND) throw new IllegalStateException("requests require a bound scope: " + state);
+            if (requests == null) {
+                requests = new HashMap<String, KeyState>(4);
+            }
             KeyState entry = requests.get(key);
             if (entry == null) {
                 if (requests.size() >= MAX_KEYS) throw new IllegalStateException("request key budget exceeded");
@@ -319,9 +391,25 @@ public final class BindingScope implements AutoCloseable {
         CommitOutcome outcome;
         Throwable failure = null;
         try {
-            outcome = validate(stamp);
+            KeyState entry = null;
+            if (stamp.scopeId() != scopeId) {
+                outcome = CommitOutcome.FOREIGN;
+            } else if (state == State.CLOSED) {
+                outcome = CommitOutcome.CLOSED;
+            } else if (state != State.BOUND) {
+                outcome = CommitOutcome.NOT_BOUND;
+            } else {
+                entry = requests == null ? null : requests.get(stamp.key());
+                if (entry == null || entry.consumed || entry.latest != stamp.requestId()
+                        || stamp.ownerEpoch() != ownerEpoch || stamp.bindingEpoch() != bindingEpoch
+                        || stamp.environmentVersion() != environmentVersion) {
+                    outcome = CommitOutcome.STALE;
+                } else {
+                    outcome = CommitOutcome.COMMITTED;
+                }
+            }
             if (outcome == CommitOutcome.COMMITTED) {
-                requests.get(stamp.key()).consumed = true;
+                entry.consumed = true;
                 try {
                     if (!installer.install(result)) outcome = CommitOutcome.REJECTED;
                 } catch (RuntimeException e) {
@@ -353,37 +441,37 @@ public final class BindingScope implements AutoCloseable {
         try {
             state = State.CLOSED;
             environment = null;
-            requests.clear();
-            List<Releasable> pending = resources;
-            resources = null;
+            if (requests != null) requests.clear();
+            ResourceNode cursor = resourceTail;
+            resourceHead = null;
+            resourceTail = null;
             Throwable failure = null;
-            for (int i = pending.size() - 1; i >= 0; i--) {
-                try {
-                    pending.get(i).release();
-                } catch (RuntimeException e) {
-                    failure = accumulate(failure, e);
-                } catch (Error e) {
-                    failure = accumulate(failure, e);
+            while (cursor != null) {
+                ResourceNode prev = cursor.prev;
+                cursor.prev = null;
+                cursor.next = null;
+                if (!cursor.removed) {
+                    cursor.removed = true;
+                    Releasable target = cursor.releasable;
+                    cursor.releasable = null;
+                    if (target != null) {
+                        try {
+                            target.release();
+                        } catch (RuntimeException e) {
+                            failure = accumulate(failure, e);
+                        } catch (Error e) {
+                            failure = accumulate(failure, e);
+                        }
+                    }
                 }
+                cursor = prev;
             }
+            if (claimedKeys != null) claimedKeys.clear();
             if (failure instanceof RuntimeException) throw (RuntimeException) failure;
             if (failure instanceof Error) throw (Error) failure;
         } finally {
             busy = false;
         }
-    }
-
-    private CommitOutcome validate(RequestStamp stamp) {
-        if (stamp.scopeId() != scopeId) return CommitOutcome.FOREIGN;
-        if (state == State.CLOSED) return CommitOutcome.CLOSED;
-        if (state != State.BOUND) return CommitOutcome.NOT_BOUND;
-        KeyState entry = requests.get(stamp.key());
-        if (entry == null || entry.consumed || entry.latest != stamp.requestId()
-                || stamp.ownerEpoch() != ownerEpoch || stamp.bindingEpoch() != bindingEpoch
-                || stamp.environmentVersion() != environmentVersion) {
-            return CommitOutcome.STALE;
-        }
-        return CommitOutcome.COMMITTED;
     }
 
     private static <R> void releaseAfterFailure(SlotBinding.Releaser<R> releaser, R result, Throwable failure) {
@@ -396,8 +484,20 @@ public final class BindingScope implements AutoCloseable {
         }
     }
 
+    private static boolean isFatal(Throwable error) {
+        return error instanceof VirtualMachineError
+                || error instanceof ThreadDeath
+                || error instanceof LinkageError;
+    }
+
     private static Throwable accumulate(Throwable first, Throwable next) {
         if (first == null) return next;
+        if (first == next) return first;
+        if ((!(first instanceof Error) && next instanceof Error)
+                || (!isFatal(first) && isFatal(next))) {
+            next.addSuppressed(first);
+            return next;
+        }
         first.addSuppressed(next);
         return first;
     }

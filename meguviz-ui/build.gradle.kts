@@ -38,6 +38,7 @@ dependencies {
         api(project(":android"))
     }
     api(libs.meguviz.ui.core)
+    testImplementation(libs.junit)
 }
 
 // Bundle the license at the archive root, not as a runtime dependency.

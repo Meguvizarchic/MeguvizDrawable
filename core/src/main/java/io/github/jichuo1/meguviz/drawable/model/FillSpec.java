@@ -26,7 +26,7 @@ public final class FillSpec {
     private int hash;
 
     private FillSpec(Kind kind, int color, float startX, float startY, float endX,
-            float endY, int[] colors, float[] stops, StateColorList stateColors) {
+            float endY, int[] ownedColors, float[] ownedStops, StateColorList stateColors) {
         this.kind = kind;
         this.color = color;
         this.startX = zero(startX);
@@ -34,10 +34,9 @@ public final class FillSpec {
         this.endX = zero(endX);
         this.endY = zero(endY);
         // Empty arrays are immutable, so the solid and stateful kinds share one instance of each.
-        this.colors = colors.length == 0 ? NO_COLORS : colors.clone();
-        this.stops = stops.length == 0 ? NO_STOPS : stops.clone();
+        this.colors = ownedColors;
+        this.stops = ownedStops;
         this.stateColors = stateColors;
-        for (int i = 0; i < this.stops.length; i++) this.stops[i] = zero(this.stops[i]);
     }
     public static FillSpec solid(int color) {
         return new FillSpec(Kind.SOLID, color, 0, 0, 0, 0, NO_COLORS, NO_STOPS, null);
@@ -61,11 +60,14 @@ public final class FillSpec {
         float[] stopCopy = stops.clone();
         float previous = 0;
         for (int i = 0; i < stopCopy.length; i++) {
-            finite(stopCopy[i]);
-            if (stopCopy[i] < 0 || stopCopy[i] > 1 || (i > 0 && stopCopy[i] < previous)) {
+            float stop = stopCopy[i];
+            finite(stop);
+            if (stop < 0f || stop > 1f || (i > 0 && stop < previous)) {
                 throw new IllegalArgumentException("stops must be ordered in [0,1]");
             }
-            previous = stopCopy[i];
+            stop = zero(stop);
+            stopCopy[i] = stop;
+            previous = stop;
         }
         return new FillSpec(Kind.LINEAR_GRADIENT, 0, startX, startY, endX, endY, colorCopy, stopCopy, null);
     }
@@ -93,14 +95,19 @@ public final class FillSpec {
         if (this == other) return true;
         if (!(other instanceof FillSpec)) return false;
         FillSpec that = (FillSpec) other;
+        if (kind != that.kind) return false;
         if (hash != 0 && that.hash != 0 && hash != that.hash) return false;
-        return kind == that.kind && color == that.color
-                && Float.floatToIntBits(startX) == Float.floatToIntBits(that.startX)
+        if (kind == Kind.SOLID) {
+            return color == that.color;
+        }
+        if (kind == Kind.STATEFUL_SOLID) {
+            return color == that.color && stateColors.equals(that.stateColors);
+        }
+        return Float.floatToIntBits(startX) == Float.floatToIntBits(that.startX)
                 && Float.floatToIntBits(startY) == Float.floatToIntBits(that.startY)
                 && Float.floatToIntBits(endX) == Float.floatToIntBits(that.endX)
                 && Float.floatToIntBits(endY) == Float.floatToIntBits(that.endY)
-                && Arrays.equals(colors, that.colors) && Arrays.equals(stops, that.stops)
-                && (stateColors == null ? that.stateColors == null : stateColors.equals(that.stateColors));
+                && Arrays.equals(colors, that.colors) && Arrays.equals(stops, that.stops);
     }
     @Override public int hashCode() {
         int cached = this.hash;

@@ -1,8 +1,8 @@
 [versions]
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 compose-bom = "2026.09.00"
-androidx-activity = "1.12.4"
-lumen = "1.5.5"
+androidx-activity = "1.13.0"
+lumen = "1.6.6"
 junit = "4.13.2"
 # The base library as released on Maven Central; Central-bound bridges are built against it.
 drawable-android-released = "1.0.0"
@@ -18,6 +18,6 @@ compose-foundation = { module = "androidx.compose.foundation:foundation" }
 androidx-activity = { module = "androidx.activity:activity", version.ref = "androidx-activity" }
 junit = { module = "junit:junit", version.ref = "junit" }
 drawable-android-released = { module = "io.github.jichuo1.meguviz:meguviz-drawable-android", version.ref = "drawable-android-released" }
-lumen-engine = { module = "com.github.jichuo1.LumenCoacervationEngine:lumen-engine", version.ref = "lumen" }
+lumen-engine = { module = "io.github.jichuo1:lumen-engine", version.ref = "lumen" }
 meguviz-android-runtime = { module = "io.github.jichuo1.meguviz:meguviz-android-runtime", version.ref = "meguviz-android" }
 meguviz-ui-core = { module = "io.github.jichuo1.meguviz:meguviz-ui-core", version.ref = "meguviz-ui" }

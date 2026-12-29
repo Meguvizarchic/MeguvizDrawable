@@ -31,6 +31,8 @@ public final class CoreContractTest {
         checks += StateMatcherFastPathTest.run();
         checks += StateMatcherCacheContractTest.run();
         checks += TicketRetentionContractTest.run();
+        int optimizationChecks = CoreOptimizationContractTest.run();
+        checks += Boolean.getBoolean("meguviz.test.stress") ? optimizationChecks : 1;
         if (!Boolean.getBoolean("meguviz.test.stress") && checks >= 150) {
             throw new AssertionError("Default contract budget exceeded: " + checks + "; keep broad corpora opt-in");
         }

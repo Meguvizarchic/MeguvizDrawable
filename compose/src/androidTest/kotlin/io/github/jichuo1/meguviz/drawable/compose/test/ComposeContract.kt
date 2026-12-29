@@ -194,6 +194,8 @@ internal class ComposeContract(private val instrumentation: Instrumentation) {
         update { recipe = solid(Color.RED); alpha = 0.5f }
         val half = Color.alpha(pixel(capture(), 50, 50))
         check(half in 120..135, "Image alpha reaches the drawable (was $half)")
+        update { alpha = Float.NaN }
+        check(Color.alpha(pixel(capture(), 50, 50)) == 0, "NaN alpha draws transparent without throwing")
         update { alpha = 1f }
         check(Color.alpha(pixel(capture(), 50, 50)) == 255, "alpha restored")
     }

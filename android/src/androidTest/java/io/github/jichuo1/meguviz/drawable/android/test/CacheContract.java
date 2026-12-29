@@ -39,10 +39,24 @@ final class CacheContract {
             sharedTileIsProducedOnceAndDeliveredOnMain(workers);
             cancelledSubscriberIsNeverCalled(workers);
             byteCapEvictsLeastRecentlyUsed(workers);
+            recycledBitmapWeighsZeroAndNullTaskRejected();
         } finally {
             workers.shutdownNow();
         }
         return checks;
+    }
+
+    private void recycledBitmapWeighsZeroAndNullTaskRejected() {
+        Bitmap recycled = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888);
+        recycled.recycle();
+        check(BitmapWeigher.INSTANCE.weigh(recycled) == 0L, "recycled bitmap weighs 0 without throwing");
+        boolean rejected = false;
+        try {
+            new MainThreadPoster().post(null);
+        } catch (NullPointerException expected) {
+            rejected = true;
+        }
+        check(rejected, "MainThreadPoster rejects null tasks");
     }
 
     private static final class Recorder implements FlightCache.Subscriber<Bitmap> {

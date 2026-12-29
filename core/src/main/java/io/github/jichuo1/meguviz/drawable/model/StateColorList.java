@@ -8,13 +8,16 @@
 
 package io.github.jichuo1.meguviz.drawable.model;
 
-import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.List;
+import java.util.RandomAccess;
 
 /** Immutable ordered state-to-color rules. A color may contain any ARGB bits. */
 public final class StateColorList {
-    private final List<StateSpec> specs;
+    private static final StateSpec[] NO_SPECS = new StateSpec[0];
+    private static final int[] NO_COLORS = new int[0];
+
+    private final StateSpec[] specs;
     private final int[] colors;
     /** Lazily cached {@link #hashCode()}; 0 means not computed yet (the String idiom, benign race). */
     private int hash;
@@ -23,17 +26,40 @@ public final class StateColorList {
         if (specs == null || colors == null) {
             throw new NullPointerException("specs and colors are required");
         }
-        if (specs.size() != colors.length) {
+        int count = specs.size();
+        if (count != colors.length) {
             throw new IllegalArgumentException("each state spec needs one color");
         }
-        ArrayList<StateSpec> copy = new ArrayList<StateSpec>(specs.size());
-        for (StateSpec spec : specs) {
-            if (spec == null) {
-                throw new NullPointerException("state spec");
-            }
-            copy.add(spec);
+        if (count == 0) {
+            this.specs = NO_SPECS;
+            this.colors = NO_COLORS;
+            return;
         }
-        this.specs = Collections.unmodifiableList(copy);
+        StateSpec[] copy = new StateSpec[count];
+        if (specs instanceof RandomAccess) {
+            for (int i = 0; i < count; i++) {
+                StateSpec spec = specs.get(i);
+                if (spec == null) {
+                    throw new NullPointerException("state spec");
+                }
+                copy[i] = spec;
+            }
+        } else {
+            int i = 0;
+            for (StateSpec spec : specs) {
+                if (spec == null) {
+                    throw new NullPointerException("state spec");
+                }
+                if (i == count) {
+                    throw new IllegalArgumentException("each state spec needs one color");
+                }
+                copy[i++] = spec;
+            }
+            if (i != count) {
+                throw new IllegalArgumentException("each state spec needs one color");
+            }
+        }
+        this.specs = copy;
         this.colors = colors.clone();
     }
 
@@ -42,7 +68,7 @@ public final class StateColorList {
     }
 
     public StateSpec specAt(int index) {
-        return specs.get(index);
+        return specs[index];
     }
 
     public int colorAt(int index) {
@@ -57,14 +83,15 @@ public final class StateColorList {
         }
         StateColorList that = (StateColorList) other;
         if (hash != 0 && that.hash != 0 && hash != that.hash) return false;
-        return specs.equals(that.specs) && java.util.Arrays.equals(colors, that.colors);
+        return Arrays.equals(colors, that.colors) && Arrays.equals(specs, that.specs);
     }
 
     @Override
     public int hashCode() {
         int cached = this.hash;
         if (cached != 0) return cached;
-        int hash = 31 * specs.hashCode() + java.util.Arrays.hashCode(colors);
+        // Arrays.hashCode(StateSpec[]) uses the exact same 31*h + elem.hashCode() recurrence as List.hashCode().
+        int hash = 31 * Arrays.hashCode(specs) + Arrays.hashCode(colors);
         this.hash = hash;
         return hash;
     }

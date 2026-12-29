@@ -1,10 +1,10 @@
 pluginManagement {
     repositories { google(); mavenCentral(); gradlePluginPortal() }
     plugins {
-        id("com.android.library") version "9.4.1"
+        id("com.android.library") version "9.5.3"
         // Declared for the optional bridge modules only; the Java modules compile no Kotlin.
-        id("org.jetbrains.kotlin.android") version "2.4.21"
-        id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"
+        id("org.jetbrains.kotlin.android") version "2.5.0"
+        id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
     }
 }
 
@@ -13,8 +13,6 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        // Lumen is published through JitPack coordinates; nothing else may resolve from there.
-        maven("https://jitpack.io") { content { includeGroup("com.github.jichuo1.LumenCoacervationEngine") } }
     }
 }
 

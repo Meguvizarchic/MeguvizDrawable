@@ -57,12 +57,16 @@ public final class ShapeProviderRegistry {
         this.maxVertices = maxVertices;
     }
     public long revision() { return revision; }
-    public boolean contains(String id) { return entries.containsKey(id); }
+    public boolean contains(String id) {
+        if (id == null) throw new IllegalArgumentException("unregistered provider: null");
+        return entries.containsKey(id);
+    }
     /** The capabilities the host offered, in sorted order. */
     public Set<String> capabilities() { return capabilities; }
 
     /** The registered descriptor, or null if the ID is not registered. */
     public ShapeProviderDescriptor descriptor(String id) {
+        if (id == null) throw new IllegalArgumentException("unregistered provider: null");
         Entry entry = entries.get(id);
         return entry == null ? null : entry.descriptor;
     }
@@ -86,6 +90,7 @@ public final class ShapeProviderRegistry {
      */
     public ShapePlanView prepare(String id, ShapeRequest request) {
         if (request == null) throw new NullPointerException("request");
+        if (id == null) throw new IllegalArgumentException("unregistered provider: null");
         Entry entry = entries.get(id);
         if (entry == null) throw new IllegalArgumentException("unregistered provider: " + id);
         String missing = firstMissingCapability(entry.descriptor);
@@ -102,7 +107,7 @@ public final class ShapeProviderRegistry {
      */
     public ShapePreparation prepareWithFallback(String id, ShapeRequest request) {
         if (request == null) throw new NullPointerException("request");
-        if (!entries.containsKey(id)) throw new IllegalArgumentException("unregistered provider: " + id);
+        if (id == null || !entries.containsKey(id)) throw new IllegalArgumentException("unregistered provider: " + id);
         List<String> reasons = new ArrayList<String>();
         Set<String> tried = new HashSet<String>();
         String[] used = new String[1];

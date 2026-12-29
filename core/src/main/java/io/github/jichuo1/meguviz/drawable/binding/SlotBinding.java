@@ -112,6 +112,8 @@ public final class SlotBinding<T> implements AutoCloseable {
 
     /** As {@link #replace(Object)}, recording the producing spec and revision. */
     public boolean replace(T replacement, Object spec, long revision) {
+        T toRelease = null;
+        boolean result;
         enter();
         try {
             requireReplacement(replacement);
@@ -126,10 +128,14 @@ public final class SlotBinding<T> implements AutoCloseable {
                 environmentRevision = revision;
                 return true;
             }
-            return replaceOwned(replacement, spec, revision);
+            T previous = installed;
+            result = write(replacement, spec, revision);
+            if (result && previous != replacement) toRelease = previous;
         } finally {
             busy = false;
         }
+        if (toRelease != null) release(toRelease);
+        return result;
     }
 
     /**
@@ -145,6 +151,8 @@ public final class SlotBinding<T> implements AutoCloseable {
     public Ensure ensure(T expected, Object spec, long revision, Factory<T> factory) {
         if (spec == null) throw new NullPointerException("spec");
         if (factory == null) throw new NullPointerException("factory");
+        T toRelease = null;
+        Ensure outcome;
         enter();
         try {
             if (state == State.NEW) {
@@ -157,27 +165,42 @@ public final class SlotBinding<T> implements AutoCloseable {
                     // The factory (or something it triggered) changed the slot; the
                     // new instance never reached the host, so releasing it is safe.
                     relinquish();
-                    release(created);
-                    return Ensure.NOT_OWNED;
+                    toRelease = created;
+                    outcome = Ensure.NOT_OWNED;
+                } else {
+                    outcome = write(created, spec, revision) ? Ensure.INSTALLED : Ensure.NOT_OWNED;
                 }
-                return write(created, spec, revision) ? Ensure.INSTALLED : Ensure.NOT_OWNED;
-            }
-            if (state != State.OWNED) return Ensure.NOT_OWNED;
-            if (slot.get() != installed) {
+            } else if (state != State.OWNED) {
+                return Ensure.NOT_OWNED;
+            } else if (slot.get() != installed) {
                 relinquish();
                 return Ensure.NOT_OWNED;
+            } else if (revision == environmentRevision && spec.equals(appliedSpec)) {
+                return Ensure.UNCHANGED;
+            } else {
+                T created = requireCreated(factory.create());
+                if (slot.get() != installed) {
+                    relinquish();
+                    toRelease = created;
+                    outcome = Ensure.NOT_OWNED;
+                } else if (installed == created) {
+                    // Guard against a factory returning the already-installed instance:
+                    // never release the live instance still in the slot.
+                    appliedSpec = spec;
+                    environmentRevision = revision;
+                    return Ensure.REPLACED;
+                } else {
+                    T previous = installed;
+                    boolean written = write(created, spec, revision);
+                    if (written && previous != created) toRelease = previous;
+                    outcome = written ? Ensure.REPLACED : Ensure.NOT_OWNED;
+                }
             }
-            if (revision == environmentRevision && spec.equals(appliedSpec)) return Ensure.UNCHANGED;
-            T created = requireCreated(factory.create());
-            if (slot.get() != installed) {
-                relinquish();
-                release(created);
-                return Ensure.NOT_OWNED;
-            }
-            return replaceOwned(created, spec, revision) ? Ensure.REPLACED : Ensure.NOT_OWNED;
         } finally {
             busy = false;
         }
+        if (toRelease != null) release(toRelease);
+        return outcome;
     }
 
     /**
@@ -187,6 +210,8 @@ public final class SlotBinding<T> implements AutoCloseable {
      * The host's former value is not released.
      */
     public boolean takeOver(T replacement, Object spec, long revision) {
+        T toRelease = null;
+        boolean result;
         enter();
         try {
             requireReplacement(replacement);
@@ -194,18 +219,24 @@ public final class SlotBinding<T> implements AutoCloseable {
             if (state == State.OWNED) {
                 if (slot.get() != installed) {
                     relinquish();
+                    result = write(replacement, spec, revision);
                 } else if (installed == replacement) {
                     appliedSpec = spec;
                     environmentRevision = revision;
                     return true;
                 } else {
-                    return replaceOwned(replacement, spec, revision);
+                    T previous = installed;
+                    result = write(replacement, spec, revision);
+                    if (result && previous != replacement) toRelease = previous;
                 }
+            } else {
+                result = write(replacement, spec, revision);
             }
-            return write(replacement, spec, revision);
         } finally {
             busy = false;
         }
+        if (toRelease != null) release(toRelease);
+        return result;
     }
 
     /** Returns false and relinquishes ownership if host code replaced the value. */
@@ -254,9 +285,11 @@ public final class SlotBinding<T> implements AutoCloseable {
      * binding closed and the instance unreleased.
      */
     @Override public void close() {
+        checkThread();
+        if (state == State.CLOSED) return;
+        T toRelease = null;
         enter();
         try {
-            if (state == State.CLOSED) return;
             Slot<T> previousSlot = slot;
             T previousValue = installed;
             boolean hadValue = state == State.OWNED;
@@ -267,11 +300,12 @@ public final class SlotBinding<T> implements AutoCloseable {
             environmentRevision = 0L;
             if (hadValue && previousSlot.get() == previousValue) {
                 previousSlot.set(null);
-                release(previousValue);
+                toRelease = previousValue;
             }
         } finally {
             busy = false;
         }
+        if (toRelease != null) release(toRelease);
     }
 
     private boolean verifyOwned() {
@@ -281,13 +315,6 @@ public final class SlotBinding<T> implements AutoCloseable {
             return false;
         }
         return true;
-    }
-
-    private boolean replaceOwned(T replacement, Object spec, long revision) {
-        T previous = installed;
-        boolean written = write(replacement, spec, revision);
-        if (written) release(previous);
-        return written;
     }
 
     private boolean write(T replacement, Object spec, long revision) {
@@ -335,8 +362,12 @@ public final class SlotBinding<T> implements AutoCloseable {
         return created;
     }
 
-    private void enter() {
+    private void checkThread() {
         if (Thread.currentThread() != owner) throw new IllegalStateException("Wrong owner thread");
+    }
+
+    private void enter() {
+        checkThread();
         if (busy) throw new IllegalStateException("Reentrant slot operation");
         busy = true;
     }

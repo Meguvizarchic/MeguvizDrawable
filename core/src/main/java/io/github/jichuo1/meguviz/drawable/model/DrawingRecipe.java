@@ -38,12 +38,28 @@ public final class DrawingRecipe {
     public static DrawingRecipe of(ShapeSpec shape, FillSpec fill) {
         return new DrawingRecipe(shape, fill, null, DEFAULT_METRICS);
     }
+    /**
+     * Shape, fill and optional stroke with {@link LayoutMetrics#unspecified() unspecified} metrics.
+     * Equal to {@code of(shape, fill).withStroke(stroke)} without allocating an intermediate recipe.
+     */
+    public static DrawingRecipe of(ShapeSpec shape, FillSpec fill, StrokeSpec stroke) {
+        return new DrawingRecipe(shape, fill, stroke, DEFAULT_METRICS);
+    }
     /** A recipe equal to this one with {@code stroke} (null removes the stroke). This recipe is unchanged. */
     public DrawingRecipe withStroke(StrokeSpec stroke) {
+        if (this.stroke == stroke || (this.stroke != null && this.stroke.equals(stroke))) {
+            return this;
+        }
         return new DrawingRecipe(shape, fill, stroke, metrics);
     }
     /** A recipe equal to this one with {@code metrics}. This recipe is unchanged. */
     public DrawingRecipe withMetrics(LayoutMetrics metrics) {
+        if (metrics == null) {
+            throw new NullPointerException("shape, fill and metrics are required");
+        }
+        if (this.metrics == metrics || this.metrics.equals(metrics)) {
+            return this;
+        }
         return new DrawingRecipe(shape, fill, stroke, metrics);
     }
     public ShapeSpec shape() { return shape; }
@@ -56,8 +72,10 @@ public final class DrawingRecipe {
         if (!(other instanceof DrawingRecipe)) return false;
         DrawingRecipe that = (DrawingRecipe) other;
         if (hash != 0 && that.hash != 0 && hash != that.hash) return false;
-        return shape.equals(that.shape) && fill.equals(that.fill) && metrics.equals(that.metrics)
-                && (stroke == null ? that.stroke == null : stroke.equals(that.stroke));
+        return (stroke == null ? that.stroke == null : stroke.equals(that.stroke))
+                && metrics.equals(that.metrics)
+                && shape.equals(that.shape)
+                && fill.equals(that.fill);
     }
     @Override public int hashCode() {
         int cached = this.hash;

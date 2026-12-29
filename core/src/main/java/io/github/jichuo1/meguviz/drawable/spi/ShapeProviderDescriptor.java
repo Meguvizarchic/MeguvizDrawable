@@ -14,6 +14,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 
 /**
  * Experimental descriptor for a pure polygon provider. Unsupported major/schema versions are rejected.
@@ -25,6 +26,8 @@ import java.util.TreeSet;
  * unsupported on a host or for a request.</p>
  */
 public final class ShapeProviderDescriptor {
+    private static final Pattern ID_PATTERN = Pattern.compile("[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+");
+
     private final String id;
     private final int spiMajor;
     private final int schemaVersion;
@@ -82,7 +85,7 @@ public final class ShapeProviderDescriptor {
     }
 
     static void requireId(String id) {
-        if (id == null || id.length() > 128 || !id.matches("[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+")) {
+        if (id == null || id.length() > 128 || !ID_PATTERN.matcher(id).matches()) {
             throw new IllegalArgumentException("provider ID must be namespaced lowercase ASCII");
         }
     }

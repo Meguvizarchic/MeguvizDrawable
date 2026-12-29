@@ -24,6 +24,7 @@ android {
 
 dependencies {
     api(project(":core"))
+    testImplementation(libs.junit)
 }
 
 // Bundle the license at the archive root, not as a runtime dependency.

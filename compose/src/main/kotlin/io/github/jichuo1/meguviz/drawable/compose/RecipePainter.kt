@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.unit.LayoutDirection
 import io.github.jichuo1.meguviz.drawable.android.RecipeDrawable
 import io.github.jichuo1.meguviz.drawable.model.DrawingRecipe
+import io.github.jichuo1.meguviz.drawable.model.Length
 import kotlin.math.roundToInt
 
 /**
@@ -49,6 +50,17 @@ public class RecipePainter(
     state: DrawableState = DrawableState.Default,
 ) : Painter(), RememberObserver, AutoCloseable {
     private val drawable = RecipeDrawable(recipe, density)
+    private val stateful = drawable.isStateful
+    private val strokeLength: Length? = recipe.stroke()?.width()
+    private val fixedStrokePx: Float = if (strokeLength == null) {
+        0f
+    } else if (strokeLength.unit() == Length.Unit.PX) {
+        strokeLength.value()
+    } else if (strokeLength.unit() == Length.Unit.DP) {
+        strokeLength.value() * density
+    } else {
+        0f
+    }
     private var redrawTick by mutableIntStateOf(0)
     private var drawing = false
     private var closed = false
@@ -68,7 +80,7 @@ public class RecipePainter(
     }
 
     init {
-        drawable.setState(state.stateSet)
+        if (stateful) drawable.setState(state.stateSet)
         drawable.callback = callback
     }
 
@@ -81,7 +93,10 @@ public class RecipePainter(
             if (closed) return
             if (field != value) {
                 field = value
-                if (drawable.setState(value.stateSet)) redrawTick++
+                if (stateful) {
+                    val changed = drawingDuring { drawable.setState(value.stateSet) }
+                    if (changed) redrawTick++
+                }
             }
         }
 
@@ -96,25 +111,40 @@ public class RecipePainter(
     // Painter calls these from inside draw(); the draw in progress already uses the new values, so
     // the drawable's own invalidation must not schedule yet another one.
     override fun applyAlpha(alpha: Float): Boolean {
-        val next = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()
+        if (closed) return true
+        val clamped = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else if (alpha.isNaN() || alpha < 0f) 0f else 1f
+        val next = (clamped * 255f).roundToInt()
         drawingDuring { drawable.alpha = next }
         return true
     }
 
     override fun applyColorFilter(colorFilter: ColorFilter?): Boolean {
+        if (closed) return true
         val next = colorFilter?.asAndroidColorFilter()
         drawingDuring { drawable.colorFilter = next }
         return true
     }
 
-    private inline fun drawingDuring(action: () -> Unit) {
+    private inline fun <T> drawingDuring(action: () -> T): T {
         val outer = drawing
         drawing = true
-        try {
+        return try {
             action()
         } finally {
             drawing = outer
         }
+    }
+
+    private fun strokeFits(width: Int, height: Int): Boolean {
+        val length = strokeLength ?: return true
+        val strokeWidth = if (length.unit() == Length.Unit.BOUNDS_FRACTION) {
+            length.value() * (if (length.axis() == Length.Axis.WIDTH) width else height).toFloat()
+        } else {
+            fixedStrokePx
+        }
+        if (!strokeWidth.isFinite() || strokeWidth >= width || strokeWidth >= height) return false
+        val inset = strokeWidth * 0.5f
+        return (width.toFloat() - inset) > inset && (height.toFloat() - inset) > inset
     }
 
     override fun DrawScope.onDraw() {
@@ -123,18 +153,22 @@ public class RecipePainter(
         if (closed || !size.width.isFinite() || !size.height.isFinite()) return
         val width = size.width.roundToInt()
         val height = size.height.roundToInt()
-        if (width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0 || !strokeFits(width, height)) return
         val mirror = mirrorInRtl && layoutDirection == LayoutDirection.Rtl
         drawingDuring {
             drawable.setBounds(0, 0, width, height)
             drawIntoCanvas { canvas ->
                 val target = canvas.nativeCanvas
-                val saved = target.save()
-                try {
-                    if (mirror) target.scale(-1f, 1f, width / 2f, height / 2f)
+                if (mirror) {
+                    val saved = target.save()
+                    try {
+                        target.scale(-1f, 1f, width / 2f, height / 2f)
+                        drawable.draw(target)
+                    } finally {
+                        target.restoreToCount(saved)
+                    }
+                } else {
                     drawable.draw(target)
-                } finally {
-                    target.restoreToCount(saved)
                 }
             }
         }

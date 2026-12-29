@@ -22,6 +22,9 @@ public final class BitmapWeigher implements FlightCache.Weigher<Bitmap> {
     private BitmapWeigher() {}
 
     @Override public long weigh(Bitmap bitmap) {
-        return bitmap.getAllocationByteCount();
+        if (bitmap == null) throw new NullPointerException("bitmap");
+        if (bitmap.isRecycled()) return 0L;
+        int bytes = bitmap.getAllocationByteCount();
+        return bytes > 0 ? bytes : 0L;
     }
 }

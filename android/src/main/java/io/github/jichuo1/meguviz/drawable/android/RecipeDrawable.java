@@ -42,25 +42,48 @@ public final class RecipeDrawable extends Drawable {
     private final DrawingRecipe recipe;
     private final float density;
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint;
     private final RectF shapeBounds = new RectF();
-    private final Path roundedPath = new Path();
-    private final float[] radius = new float[8];
-    private final float[] resolved = new float[8];
+    private Path roundedPath;
+    private float[] radius;
+    private float uniformRx;
+    private float uniformRy;
     private boolean hasGeometry;
     private boolean uniformRadius;
-    private int alpha = 255;
+    private float strokeWidth;
+    private int alpha;
+    private int fillPaintAlpha;
+    private int strokePaintAlpha;
+    private int currentFillColor;
     private ColorFilter explicitFilter;
     private ColorStateList tint;
-    private PorterDuff.Mode tintMode = PorterDuff.Mode.SRC_IN;
+    private PorterDuff.Mode tintMode;
     private ColorFilter tintFilter;
     private int tintColor;
+    private PorterDuffColorFilter cachedTintFilter;
+    private int cachedTintColor;
+    private PorterDuff.Mode cachedTintMode;
+    private PorterDuffColorFilter altTintFilter;
+    private int altTintColor;
+    private PorterDuff.Mode altTintMode;
+    private int[] gradientColors;
+    private float[] gradientStops;
+    private LinearGradient gradientShader;
+    private float gradStartX;
+    private float gradStartY;
+    private float gradEndX;
+    private float gradEndY;
+    private boolean hasGradientShader;
     /** Owner-thread memo of the compiled state table; null means "not resolved yet" or "use direct". */
     private StateMatcher.PreparedMatcher stateMatcher;
     private boolean stateMatcherResolved;
 
     /** Density is fixed for the lifetime of this instance. Construct a new instance on density change. */
     public RecipeDrawable(DrawingRecipe recipe, float density) {
+        this(recipe, density, 255, PorterDuff.Mode.SRC_IN, 0);
+    }
+
+    private RecipeDrawable(DrawingRecipe recipe, float density, int alpha, PorterDuff.Mode tintMode, int configurations) {
         if (recipe == null) throw new NullPointerException("recipe");
         if (Float.isNaN(density) || Float.isInfinite(density) || density <= 0f) {
             throw new IllegalArgumentException("density must be finite and positive");
@@ -72,9 +95,24 @@ public final class RecipeDrawable extends Drawable {
         }
         this.recipe = recipe;
         this.density = density;
+        this.alpha = alpha;
+        this.tintMode = tintMode;
+        if (configurations != 0) setChangingConfigurations(configurations);
         fillPaint.setStyle(Paint.Style.FILL);
-        strokePaint.setStyle(Paint.Style.STROKE);
-        updateAppearance();
+        StrokeSpec stroke = recipe.stroke();
+        if (stroke != null) {
+            Paint sp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sp.setStyle(Paint.Style.STROKE);
+            sp.setColor(stroke.color());
+            this.strokePaint = sp;
+        } else {
+            this.strokePaint = null;
+        }
+        // Resolve the initial empty state directly so construction and ConstantState.newDrawable()
+        // never pay state-table compilation cost unless the drawable actually changes state.
+        currentFillColor = resolveFillColor(false);
+        applyFillColorAndAlpha();
+        applyStrokeAlpha();
     }
 
     /**
@@ -92,10 +130,16 @@ public final class RecipeDrawable extends Drawable {
 
     public DrawingRecipe recipe() { return recipe; }
 
+    /** Package-private for {@link RecipeRipples}; fixed for the lifetime of this instance. */
+    float density() { return density; }
+
     @Override public void draw(Canvas canvas) {
         if (!hasGeometry || !isVisible()) return;
-        drawShape(canvas, fillPaint);
-        if (recipe.stroke() != null && strokePaint.getStrokeWidth() > 0f) {
+        boolean hasFilter = explicitFilter != null || tintFilter != null;
+        if (fillPaintAlpha != 0 || hasFilter) {
+            drawShape(canvas, fillPaint);
+        }
+        if (strokePaint != null && strokeWidth > 0f && (strokePaintAlpha != 0 || hasFilter)) {
             drawShape(canvas, strokePaint);
         }
     }
@@ -105,8 +149,15 @@ public final class RecipeDrawable extends Drawable {
             case RECTANGLE: canvas.drawRect(shapeBounds, paint); break;
             case ELLIPSE: canvas.drawOval(shapeBounds, paint); break;
             case ROUND_RECT:
-                if (uniformRadius) canvas.drawRoundRect(shapeBounds, radius[0], radius[1], paint);
-                else canvas.drawPath(roundedPath, paint);
+                if (uniformRadius) {
+                    if (uniformRx == 0f || uniformRy == 0f) {
+                        canvas.drawRect(shapeBounds, paint);
+                    } else {
+                        canvas.drawRoundRect(shapeBounds, uniformRx, uniformRy, paint);
+                    }
+                } else {
+                    canvas.drawPath(roundedPath, paint);
+                }
                 break;
             default: throw new AssertionError("unsupported shape");
         }
@@ -116,40 +167,67 @@ public final class RecipeDrawable extends Drawable {
         float width = (float) ((double) bounds.right - bounds.left);
         float height = (float) ((double) bounds.bottom - bounds.top);
         hasGeometry = false;
-        fillPaint.setShader(null);
-        roundedPath.reset();
-        if (width <= 0f || height <= 0f) return;
+        if (roundedPath != null) roundedPath.reset();
+        if (width <= 0f || height <= 0f) {
+            if (fillPaint.getShader() != null) fillPaint.setShader(null);
+            return;
+        }
         if ((float) bounds.right <= (float) bounds.left || (float) bounds.bottom <= (float) bounds.top) {
+            if (fillPaint.getShader() != null) fillPaint.setShader(null);
             throw new IllegalArgumentException("bounds collapse at Canvas float precision");
         }
 
         StrokeSpec stroke = recipe.stroke();
-        float strokeWidth = stroke == null ? 0f : resolve(stroke.width(), width, height);
-        strokePaint.setStrokeWidth(strokeWidth);
-        if (strokeWidth >= width || strokeWidth >= height) {
+        float nextStrokeWidth = stroke == null ? 0f : resolve(stroke.width(), width, height);
+        if (nextStrokeWidth >= width || nextStrokeWidth >= height) {
+            if (fillPaint.getShader() != null) fillPaint.setShader(null);
             throw new IllegalArgumentException("stroke is too wide for these bounds");
         }
-        float inset = strokeWidth / 2f;
+        float inset = nextStrokeWidth / 2f;
         shapeBounds.set(bounds.left + inset, bounds.top + inset,
                 bounds.right - inset, bounds.bottom - inset);
         if (shapeBounds.width() <= 0f || shapeBounds.height() <= 0f) {
+            if (fillPaint.getShader() != null) fillPaint.setShader(null);
             throw new IllegalArgumentException("shape bounds collapse at Canvas float precision");
         }
+        strokeWidth = nextStrokeWidth;
+        if (strokePaint != null) strokePaint.setStrokeWidth(nextStrokeWidth);
 
         ShapeSpec shape = recipe.shape();
         if (shape.kind() == ShapeSpec.Kind.ROUND_RECT) {
-            Length[] source = shape.radii();
-            // Reused scratch: CornerRadii.normalize copies its input and never keeps it, and a
-            // drawable instance is confined to its owner thread, so this array never escapes.
-            float[] resolved = this.resolved;
-            for (int i = 0; i < 8; i++) resolved[i] = resolve(source[i], width, height);
-            float[] normalized = CornerRadii.normalize(shapeBounds.width(), shapeBounds.height(), resolved);
-            System.arraycopy(normalized, 0, radius, 0, radius.length);
-            uniformRadius = true;
-            for (int i = 2; i < 8; i += 2) {
-                uniformRadius &= radius[i] == radius[0] && radius[i + 1] == radius[1];
+            Length uniformLen = shape.uniformRadius();
+            if (uniformLen != null) {
+                float r = normalizeUniformRadius(shapeBounds.width(), shapeBounds.height(),
+                        resolve(uniformLen, width, height));
+                uniformRadius = true;
+                uniformRx = r;
+                uniformRy = r;
+            } else {
+                float[] buf = this.radius;
+                if (buf == null) {
+                    buf = new float[8];
+                    this.radius = buf;
+                }
+                for (int i = 0; i < 8; i++) buf[i] = resolve(shape.radiusAt(i), width, height);
+                CornerRadii.normalizeInto(shapeBounds.width(), shapeBounds.height(), buf, buf);
+                float rx0 = buf[0];
+                float ry0 = buf[1];
+                boolean uniform = true;
+                for (int i = 2; i < 8; i += 2) {
+                    if (buf[i] != rx0 || buf[i + 1] != ry0) {
+                        uniform = false;
+                        break;
+                    }
+                }
+                uniformRadius = uniform;
+                if (uniform) {
+                    uniformRx = rx0;
+                    uniformRy = ry0;
+                } else {
+                    if (roundedPath == null) roundedPath = new Path();
+                    roundedPath.addRoundRect(shapeBounds, buf, Path.Direction.CW);
+                }
             }
-            if (!uniformRadius) roundedPath.addRoundRect(shapeBounds, radius, Path.Direction.CW);
         }
         FillSpec fill = recipe.fill();
         if (fill.kind() == FillSpec.Kind.LINEAR_GRADIENT) {
@@ -158,12 +236,47 @@ public final class RecipeDrawable extends Drawable {
             float endX = gradientCoordinate(bounds.left, fill.endX(), width);
             float endY = gradientCoordinate(bounds.top, fill.endY(), height);
             if (startX == endX && startY == endY) {
+                if (fillPaint.getShader() != null) fillPaint.setShader(null);
                 throw new IllegalArgumentException("gradient endpoints collapse at these bounds");
             }
-            fillPaint.setShader(new LinearGradient(startX, startY, endX, endY,
-                    fill.colors(), fill.stops(), Shader.TileMode.CLAMP));
+            if (!hasGradientShader || startX != gradStartX || startY != gradStartY
+                    || endX != gradEndX || endY != gradEndY) {
+                if (gradientColors == null) {
+                    gradientColors = fill.colors();
+                    gradientStops = fill.stops();
+                }
+                gradientShader = new LinearGradient(startX, startY, endX, endY,
+                        gradientColors, gradientStops, Shader.TileMode.CLAMP);
+                gradStartX = startX;
+                gradStartY = startY;
+                gradEndX = endX;
+                gradEndY = endY;
+                hasGradientShader = true;
+                fillPaint.setShader(gradientShader);
+            } else if (fillPaint.getShader() != gradientShader) {
+                fillPaint.setShader(gradientShader);
+            }
         }
         hasGeometry = true;
+    }
+
+    /** Matches {@link CornerRadii#normalizeInto} bit-for-bit for eight identical corner radii without arrays. */
+    private static float normalizeUniformRadius(float width, float height, float raw) {
+        if (raw <= 0f) return 0f;
+        double edge = Math.min(width, height);
+        double sum = (double) raw + raw;
+        double scale = sum > 0.0 ? Math.min(1.0, edge / sum) : 1.0;
+        if (scale < 1.0) {
+            float scaled = (float) (raw * scale);
+            double sum2 = (double) scaled + scaled;
+            double correction = sum2 > 0.0 ? Math.min(1.0, edge / sum2) : 1.0;
+            if (correction < 1.0) {
+                float adjusted = (float) (scaled * correction);
+                scaled = adjusted > 0f ? Math.nextAfter(adjusted, 0.0) : 0f;
+            }
+            return scaled > 0f ? scaled : 0f;
+        }
+        return raw;
     }
 
     private static float gradientCoordinate(int origin, float fraction, float extent) {
@@ -193,12 +306,21 @@ public final class RecipeDrawable extends Drawable {
 
     @Override public void setAlpha(int alpha) {
         if (alpha < 0 || alpha > 255) throw new IllegalArgumentException("alpha must be in [0,255]");
-        if (this.alpha != alpha) { this.alpha = alpha; updateAppearance(); invalidateSelf(); }
+        if (this.alpha != alpha) {
+            this.alpha = alpha;
+            applyFillAlpha();
+            applyStrokeAlpha();
+            invalidateSelf();
+        }
     }
     @Override public int getAlpha() { return alpha; }
 
     @Override public void setColorFilter(ColorFilter filter) {
-        if (explicitFilter != filter) { explicitFilter = filter; updateAppearance(); invalidateSelf(); }
+        if (explicitFilter != filter) {
+            explicitFilter = filter;
+            applyColorFilters();
+            invalidateSelf();
+        }
     }
     @Override public ColorFilter getColorFilter() { return explicitFilter; }
     @Override public void setTintList(ColorStateList tint) {
@@ -229,55 +351,98 @@ public final class RecipeDrawable extends Drawable {
     /** The framework retains its state array, so never expose that array to callers. */
     @Override public int[] getState() { return super.getState().clone(); }
     @Override protected boolean onStateChange(int[] state) {
-        int previousFill = fillPaint.getColor();
+        boolean statefulFill = recipe.fill().kind() == FillSpec.Kind.STATEFUL_SOLID;
+        boolean statefulTint = tint != null && tint.isStateful();
+        if (!statefulFill && !statefulTint) return false;
+        boolean fillChanged = false;
+        if (statefulFill) {
+            int nextFill = resolveFillColor(true);
+            if (nextFill != currentFillColor) {
+                currentFillColor = nextFill;
+                applyFillColorAndAlpha();
+                fillChanged = true;
+            }
+        }
         boolean tintChanged = false;
-        if (tint != null && tint.isStateful()) {
+        if (statefulTint) {
             int nextTintColor = tint.getColorForState(state, tint.getDefaultColor());
             if (tintMode != null && tintColor != nextTintColor) {
                 tintColor = nextTintColor;
-                tintFilter = new PorterDuffColorFilter(tintColor, tintMode);
-                tintChanged = explicitFilter == null;
+                tintFilter = obtainTintFilter(tintColor, tintMode);
+                if (explicitFilter == null) {
+                    applyColorFilters();
+                    tintChanged = true;
+                }
             }
         }
-        if (recipe.fill().kind() == FillSpec.Kind.STATEFUL_SOLID || tintChanged) updateAppearance();
-        boolean changed = previousFill != fillPaint.getColor() || tintChanged;
+        boolean changed = fillChanged || tintChanged;
         if (changed) invalidateSelf();
         return changed;
     }
     private void updateTint() {
         tintColor = tint == null ? 0 : tint.getColorForState(super.getState(), tint.getDefaultColor());
-        tintFilter = tint == null || tintMode == null ? null : new PorterDuffColorFilter(tintColor, tintMode);
-        updateAppearance();
+        tintFilter = tint == null || tintMode == null ? null : obtainTintFilter(tintColor, tintMode);
+        applyColorFilters();
     }
-    private void updateAppearance() {
+    private PorterDuffColorFilter obtainTintFilter(int color, PorterDuff.Mode mode) {
+        if (cachedTintFilter != null && cachedTintColor == color && cachedTintMode == mode) {
+            return cachedTintFilter;
+        }
+        if (altTintFilter != null && altTintColor == color && altTintMode == mode) {
+            return altTintFilter;
+        }
+        PorterDuffColorFilter created = new PorterDuffColorFilter(color, mode);
+        altTintFilter = cachedTintFilter;
+        altTintColor = cachedTintColor;
+        altTintMode = cachedTintMode;
+        cachedTintFilter = created;
+        cachedTintColor = color;
+        cachedTintMode = mode;
+        return created;
+    }
+    private int resolveFillColor(boolean allowPrepare) {
         FillSpec fill = recipe.fill();
-        int fillColor;
         if (fill.kind() == FillSpec.Kind.SOLID) {
-            fillColor = fill.color();
-        } else if (fill.kind() == FillSpec.Kind.STATEFUL_SOLID) {
-            StateMatcher.PreparedMatcher prepared = stateMatcher();
-            int index = prepared == null
-                    ? StateMatcher.matchIndex(fill.stateColors(), super.getState())
-                    : prepared.matchIndex(super.getState());
-            fillColor = index < 0 ? fill.fallbackColor() : fill.stateColors().colorAt(index);
-        } else {
-            fillColor = Color.WHITE;
+            return fill.color();
         }
-        fillPaint.setColor(fillColor);
-        fillPaint.setAlpha(multipliedAlpha(Color.alpha(fillColor), alpha));
-        StrokeSpec stroke = recipe.stroke();
-        if (stroke != null) {
-            strokePaint.setColor(stroke.color());
-            strokePaint.setAlpha(multipliedAlpha(Color.alpha(stroke.color()), alpha));
+        if (fill.kind() == FillSpec.Kind.STATEFUL_SOLID) {
+            int[] state = super.getState();
+            int index;
+            if (allowPrepare) {
+                StateMatcher.PreparedMatcher prepared = stateMatcher();
+                index = prepared == null
+                        ? StateMatcher.matchIndex(fill.stateColors(), state)
+                        : prepared.matchIndex(state);
+            } else {
+                index = StateMatcher.matchIndex(fill.stateColors(), state);
+            }
+            return index < 0 ? fill.fallbackColor() : fill.stateColors().colorAt(index);
         }
+        return Color.WHITE;
+    }
+    private void applyFillColorAndAlpha() {
+        fillPaint.setColor(currentFillColor);
+        applyFillAlpha();
+    }
+    private void applyFillAlpha() {
+        fillPaintAlpha = multipliedAlpha(Color.alpha(currentFillColor), alpha);
+        fillPaint.setAlpha(fillPaintAlpha);
+    }
+    private void applyStrokeAlpha() {
+        if (strokePaint != null) {
+            strokePaintAlpha = multipliedAlpha(Color.alpha(recipe.stroke().color()), alpha);
+            strokePaint.setAlpha(strokePaintAlpha);
+        }
+    }
+    private void applyColorFilters() {
         ColorFilter filter = explicitFilter != null ? explicitFilter : tintFilter;
         fillPaint.setColorFilter(filter);
-        strokePaint.setColorFilter(filter);
+        if (strokePaint != null) strokePaint.setColorFilter(filter);
     }
     private static int multipliedAlpha(int first, int second) { return (first * second + 127) / 255; }
 
     /**
-     * Compiles the state table once per instance, on the first stateful lookup.
+     * Compiles the state table once per instance, on the first stateful lookup after construction.
      *
      * <p>Deliberately lazy: {@code ConstantState.newDrawable()} and XML inflation create many
      * instances that may never change state, and preparing at construction would pay the table
@@ -337,12 +502,7 @@ public final class RecipeDrawable extends Drawable {
         }
 
         @Override public Drawable newDrawable() {
-            RecipeDrawable result = new RecipeDrawable(recipe, density);
-            result.alpha = alpha;
-            result.tintMode = tintMode;
-            result.setChangingConfigurations(configurations);
-            result.updateTint();
-            return result;
+            return new RecipeDrawable(recipe, density, alpha, tintMode, configurations);
         }
 
         @Override public int getChangingConfigurations() { return configurations; }

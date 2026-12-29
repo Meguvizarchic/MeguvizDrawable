@@ -23,7 +23,9 @@ import io.github.jichuo1.meguviz.drawable.model.FillSpec
 import io.github.jichuo1.meguviz.drawable.model.LayoutMetrics
 import io.github.jichuo1.meguviz.drawable.model.ShapeSpec
 import io.github.jichuo1.meguviz.drawable.ui.RecipeBackground
+import io.github.jichuo1.meguviz.drawable.ui.RecipeForeground
 import io.github.jichuo1.meguviz.drawable.ui.bindRecipeBackground
+import io.github.jichuo1.meguviz.drawable.ui.bindRecipeForeground
 import io.github.jichuo1.meguviz.ui.ComponentType
 import io.github.jichuo1.meguviz.ui.CreationEnvironment
 import io.github.jichuo1.meguviz.ui.UiSession
@@ -53,6 +55,7 @@ internal class UiContract(private val instrumentation: Instrumentation) {
             propertyConflictsAreRefused()
             releaseAndRebindClose()
             sessionCloseClearsTheBackground()
+            foregroundWritesSkipsCoexistsWithBackgroundAndCloses()
         } finally {
             main { activity.finish() }
         }
@@ -163,6 +166,11 @@ internal class UiContract(private val instrumentation: Instrumentation) {
             submitAndSettle(background, recipe(Color.RED))
             check(main { background.skips } == 1L && background(f.view) === rebuilt,
                 "at the unchanged new density an equal recipe is skipped again")
+            // Changing only float displayMetrics.density (leaving densityDpi unchanged) must also rebuild.
+            main { metrics.density = originalDensity * 1.5f }
+            submitAndSettle(background, recipe(Color.RED))
+            check(main { background.writes } == 3L && background(f.view) !== rebuilt && drawnRecipe(f.view) == recipe(Color.RED),
+                "a float-only density change rebuilds an equal recipe")
         } finally {
             main { metrics.densityDpi = originalDpi; metrics.density = originalDensity }
             main { f.session.close() }
@@ -208,6 +216,44 @@ internal class UiContract(private val instrumentation: Instrumentation) {
         main { f.session.close() }
         check(background(f.view) == null && main { installed!!.callback } == null, "closing the session clears and detaches")
         main { background.close() }
+    }
+
+    private fun foregroundWritesSkipsCoexistsWithBackgroundAndCloses() {
+        val f = fixture()
+        val background = main { f.session.bindRecipeBackground(f.ref) }
+        val foreground = main { f.session.bindRecipeForeground(f.ref) }
+        check(foreground.isSupported, "API 27+ View foreground is supported")
+        expectFailure<IllegalStateException> { f.session.bindRecipeForeground(f.ref) }
+        submitAndSettle(background, recipe(Color.RED))
+        main { foreground.submit(recipe(Color.BLUE)) }
+        awaitFrames(2)
+        val firstFg = main { f.view.foreground }
+        check(firstFg is RecipeDrawable && firstFg.recipe() == recipe(Color.BLUE) && main { foreground.writes } == 1L,
+            "foreground installs independently alongside background")
+        check(drawnRecipe(f.view) == recipe(Color.RED), "background stays intact when foreground writes")
+
+        // Equal foreground recipe is skipped without rebuilding.
+        main { foreground.submit(recipe(Color.BLUE)) }
+        awaitFrames(2)
+        check(main { foreground.skips } == 1L && main { f.view.foreground } === firstFg,
+            "equal foreground recipe is skipped")
+
+        // Host replacement is respected until reclaim().
+        val hostFg = ColorDrawable(Color.GREEN)
+        main { f.view.foreground = hostFg }
+        main { foreground.submit(recipe(Color.YELLOW)) }
+        awaitFrames(2)
+        check(main { f.view.foreground } === hostFg && !main { foreground.isOwned },
+            "foreground does not overwrite host replacement")
+        main { foreground.reclaim(); foreground.submit(recipe(Color.YELLOW)) }
+        awaitFrames(2)
+        check(main { f.view.foreground } is RecipeDrawable && main { foreground.isOwned },
+            "reclaim restores foreground ownership")
+
+        main { f.session.close() }
+        check(main { f.view.foreground } == null && background(f.view) == null,
+            "closing the session clears both background and foreground")
+        main { foreground.close(); background.close() }
     }
 
     private inline fun <reified T : Throwable> expectFailure(crossinline action: () -> Unit) {

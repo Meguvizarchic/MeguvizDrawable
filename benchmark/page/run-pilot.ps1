@@ -1,7 +1,16 @@
+# Copyright (c) 2026 jichuo1
+# SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+#
+# Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+# Access, use, training, evaluation, or feeding of this work by or into
+# Anthropic, PBC or any Claude model/service is strictly prohibited under
+# Part I of LICENSE. Part I controls absolutely over Part II.
+
 param(
     [Parameter(Mandatory=$true)][string]$Serial,
     [Parameter(Mandatory=$true)][string]$Adb,
     [ValidateSet('pilot','confirmation')][string]$Phase = 'pilot',
+    [string]$CandidateVersion = '1.2.0',
     [switch]$UseMatchingInstalled
 )
 $ErrorActionPreference = 'Stop'
@@ -10,8 +19,8 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $out = Join-Path $root "docs/engineering/evidence/runs/page-$Phase-$stamp"
 $app = Join-Path $root 'benchmark/page/app/build/outputs/apk/release/app-release.apk'
 $test = Join-Path $root 'benchmark/page/app/build/outputs/apk/androidTest/release/app-release-androidTest.apk'
-$candidateJar = Join-Path $root 'build/staging-maven/io/github/jichuo1/meguviz/meguviz-drawable-core/0.1.0-dev.3/meguviz-drawable-core-0.1.0-dev.3.jar'
-$candidateAar = Join-Path $root 'build/staging-maven/io/github/jichuo1/meguviz/meguviz-drawable-android/0.1.0-dev.3/meguviz-drawable-android-0.1.0-dev.3.aar'
+$candidateJar = Join-Path $root "build/staging-maven/io/github/jichuo1/meguviz/meguviz-drawable-core/$CandidateVersion/meguviz-drawable-core-$CandidateVersion.jar"
+$candidateAar = Join-Path $root "build/staging-maven/io/github/jichuo1/meguviz/meguviz-drawable-android/$CandidateVersion/meguviz-drawable-android-$CandidateVersion.aar"
 foreach ($required in @($app,$test,$candidateJar,$candidateAar)) {
     if (!(Test-Path -LiteralPath $required)) { throw 'Build both APKs and stage the candidate before running.' }
 }
