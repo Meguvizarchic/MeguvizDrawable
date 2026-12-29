@@ -15,16 +15,16 @@ Define a shape, fill, gradient or stroke as an immutable Java recipe. Use the sa
 
 Enable `google()` and `mavenCentral()` in your Gradle repositories (no JitPack required). Android modules require `compileSdk` 37 or newer; `:core` and `:android` stay pure Java 8 with zero `kotlin-stdlib` dependency.
 
-> **Release baseline vs. `main` working tree**
-> - **Published on Maven Central (`1.2.0`)**: `meguviz-drawable-core`, `meguviz-drawable-android`, `meguviz-drawable-compose`, `meguviz-drawable-meguviz-android`, `meguviz-drawable-meguviz-ui` (aligned by `io.github.jichuo1.meguviz:meguviz-bom:1.2.0`; Kotlin modules built with Kotlin `2.4.21` / metadata `2.4.0`, compatible with Kotlin `2.3+`).
-> - **Current `main` (next release)**: built with Gradle `9.9.4`, AGP `9.5.3`, Kotlin `2.5.0` (metadata `2.5.0`, source-build Kotlin consumers `2.4+`, recommended `2.5.0`), and Maven Central `io.github.jichuo1:lumen-engine:1.6.6`. Java bytecode floors are unchanged (Java 8 for `:core` / `:android`, Java 17 for bridges). APIs introduced on `main` (marked *`main` / next release* below) are not yet in the immutable Central `1.2.0` artifacts.
+> **Release version (`1.2.3`) vs. published Maven Central baseline (`1.2.0`)**
+> - **Current repository / `main` (`1.2.3`)**: built with Gradle `9.9.4`, AGP `9.5.3`, Kotlin `2.5.0` (metadata `2.5.0`, Kotlin consumers `2.4+`, recommended `2.5.0`), and Maven Central `io.github.jichuo1:lumen-engine:1.6.6`. Java bytecode floors are unchanged (Java 8 for `:core` / `:android`, Java 17 for bridges). Includes all APIs marked *`1.2.3`* / *`main`* below.
+> - **Already published on Maven Central (`1.2.0`)**: `meguviz-drawable-core`, `meguviz-drawable-android`, `meguviz-drawable-compose`, `meguviz-drawable-meguviz-android`, `meguviz-drawable-meguviz-ui` (aligned by `io.github.jichuo1.meguviz:meguviz-bom:1.2.0`; Kotlin modules built with Kotlin `2.4.21` / metadata `2.4.0`, compatible with Kotlin `2.3+`). Until `1.2.3` is published to Maven Central, Central resolution uses `1.2.0` and does not include the `1.2.3` additions.
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
-    implementation("io.github.jichuo1.meguviz:meguviz-drawable-android")
-    // Or declare the version directly:
-    // implementation("io.github.jichuo1.meguviz:meguviz-drawable-android:1.2.0")
+    implementation("io.github.jichuo1.meguviz:meguviz-drawable-android:1.2.3")
+    // Or align to the already-published Maven Central 1.2.0 family BOM:
+    // implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
+    // implementation("io.github.jichuo1.meguviz:meguviz-drawable-android")
 }
 ```
 
@@ -65,7 +65,7 @@ All published artifacts share groupId `io.github.jichuo1.meguviz` (`1.2.0` on Ce
 
 ## Fast paths & anti-patterns
 
-| Scenario | Avoid (clumsy / legacy) | Prefer (fast path) |
+| Scenario | Avoid (legacy / verbose) | Prefer (fast path) |
 | --- | --- | --- |
 | Stroked recipe | `new DrawingRecipe(s, f, st, LayoutMetrics.unspecified())` or rebuilding per bind | Hoist immutable `DrawingRecipe` to `static final`; use `DrawingRecipe.of(s, f, st)` *(main)* (single alloc) |
 | Preserving View padding (RTL-safe) | Saving `getPaddingLeft/Right` then `setPadding(...)` (breaks `paddingStart/End`) | `ViewSlots.setBackgroundPreservingPadding(view, bg)` *(main)* or `ViewSlots.background(view, PRESERVE_HOST)` |
@@ -74,7 +74,7 @@ All published artifacts share groupId `io.github.jichuo1.meguviz` (`1.2.0` on Ce
 | MeguvizAndroid async frame install | Creating a new `MeguvizBinding` per update or raw `Handler.post` | Reuse one `MeguvizBinding` instance (same-epoch shared `BindingLease` + lock-free 2-slot work pool on `main`) |
 | Shared raster cache & trim | Rendering on UI thread, ignoring `Status.READY`, or `close()` + recreate on trim | UI draw calls `peek(key)` (lock-free 0 B); check `Status.READY` synchronously; use `trimToWeight`/`clear` *(main)* |
 | High-frequency state lookup | Calling `StateMatcher.matchIndex` in tight loops or per-call `HashMap` lookup | `RecipeDrawable` lazily caches via `StateMatcherCache.shared()`; standalone callers keep `StateMatcher.prepare(rules)` |
-| View-keyed tracking maps | Storing `Drawable` / `Binding` in `WeakHashMap<View, ...>` (strong back-reference leak!) | Own via `BindingScope` / `UiSession` / `LifecycleScope`, or wrap values in `WeakReference` |
+| View-keyed tracking maps | Storing `Drawable` / `Binding` in `WeakHashMap<View, ...>` (strong back-reference leak) | Own via `BindingScope` / `UiSession` / `LifecycleScope`, or wrap values in `WeakReference` |
 
 ## Docs & Examples
 

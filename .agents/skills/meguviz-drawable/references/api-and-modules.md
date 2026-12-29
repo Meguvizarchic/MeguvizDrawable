@@ -1,26 +1,26 @@
 # MeguvizDrawable API 与模块速查
 
-本文件整理 `MeguvizDrawable` 的模块坐标、双轨发布边界（Central `1.2.0` vs 当前 `main` / 下一版本）、SDK/语言要求、全量公开 API 签名及家族桥接边界。
+本文件整理 `MeguvizDrawable` 的模块坐标、版本差异（当前仓库 `1.2.3` 与 Maven Central 历史基线 `1.2.0`）、SDK/语言要求、全量公开 API 签名及家族桥接边界。
 
-> **双轨标注约定**：未标注的 API 已包含于 Maven Central **`1.2.0`**；标注 **`[main/下版]`** 的公开 API 已合入仓库 `main` 分支，但**尚未包含在不可变的 Central `1.2.0` 制品中**，须源码/本地 staging 构建或升级至下一发布版本后使用。
+> **版本标记说明**：未标注的 API 已包含于 Maven Central **`1.2.0`**；标注 **`[main/下版]`** 的公开 API 包含在当前 **`1.2.3`**（`main`）中，尚未包含在已发布的 Central `1.2.0` 制品中。
 
 ## 1. 模块坐标、平台要求与发布状态
 
-除 `meguviz-drawable-lumen` 外，以下 5 个制品已发布至 Maven Central `1.2.0`（`groupId`：`io.github.jichuo1.meguviz`），由 `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 对齐版本。全仓已彻底移除 JitPack，仅启用 `google()` 与 `mavenCentral()`。
+6 个模块在当前仓库中统一版本为 **`1.2.3`**（`groupId`：`io.github.jichuo1.meguviz`）；除 `meguviz-drawable-lumen` 外，前 5 个制品在 Maven Central 的已发布基线为 `1.2.0`（由 `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 对齐）。全仓已彻底移除 JitPack，仅启用 `google()` 与 `mavenCentral()`。
 
 | Artifact ID | 子项目 | minSdk / 运行时 | compileSdk / 语言 | Central 状态 | 关键依赖与说明 |
 | --- | --- | --- | --- | --- | --- |
-| `meguviz-drawable-core` | `:core` | JVM 8+ | Java 8 | `1.2.0` 已发布 | 零外部依赖；配方模型、状态编译与缓存、`FlightCache`、`BindingScope`、SPI |
-| `meguviz-drawable-android` | `:android` | `21` | `37` / Java 8 | `1.2.0` 已发布 | 仅依赖 `core`；零 `kotlin-stdlib` / Compose 运行时 |
-| `meguviz-drawable-compose` | `:compose` | `23` | `37` / Java 17 + Kotlin | `1.2.0` 已发布 | 依赖 `android`、Compose BOM `2026.09.00`（`runtime`/`ui-graphics`/`ui`） |
-| `meguviz-drawable-meguviz-android` | `:meguviz-android` | `27` | `37` / Java 17 | `1.2.0` 已发布 | 依赖 `android` 与 `meguviz-android-runtime:1.2.0`；零 `kotlin-stdlib` |
-| `meguviz-drawable-meguviz-ui` | `:meguviz-ui` | `27` | `37` / Java 17 + Kotlin | `1.2.0` 已发布 | 依赖 `android` 与 `meguviz-ui-core:1.2.0` |
-| `meguviz-drawable-lumen` | `:lumen` | `27` | `37` / Java 17 | **未入 Central（仅源码）** | 依赖本地 `:core`（`BindingScope.claim`）、`:android` 与 Central `io.github.jichuo1:lumen-engine:1.6.6` |
+| `meguviz-drawable-core` | `:core` | JVM 8+ | Java 8 | `1.2.0` 已发布（仓库 `1.2.3`） | 零外部依赖；配方模型、状态编译与缓存、`FlightCache`、`BindingScope`、SPI |
+| `meguviz-drawable-android` | `:android` | `21` | `37` / Java 8 | `1.2.0` 已发布（仓库 `1.2.3`） | 仅依赖 `core`；零 `kotlin-stdlib` / Compose 运行时 |
+| `meguviz-drawable-compose` | `:compose` | `23` | `37` / Java 17 + Kotlin | `1.2.0` 已发布（仓库 `1.2.3`） | 依赖 `android`、Compose BOM `2026.09.00`（`runtime`/`ui-graphics`/`ui`） |
+| `meguviz-drawable-meguviz-android` | `:meguviz-android` | `27` | `37` / Java 17 | `1.2.0` 已发布（仓库 `1.2.3`） | 依赖 `android` 与 `meguviz-android-runtime:1.2.0`；零 `kotlin-stdlib` |
+| `meguviz-drawable-meguviz-ui` | `:meguviz-ui` | `27` | `37` / Java 17 + Kotlin | `1.2.0` 已发布（仓库 `1.2.3`） | 依赖 `android` 与 `meguviz-ui-core:1.2.0` |
+| `meguviz-drawable-lumen` | `:lumen` | `27` | `37` / Java 17 | **未入 Central（仅源码 `1.2.3`）** | 依赖本地 `:core`（`BindingScope.claim`）、`:android` 与 Central `io.github.jichuo1:lumen-engine:1.6.6` |
 
 > **工具链与构建说明**：
+> - **`1.2.3`（`main`）**：Gradle `9.9.4`、AGP `9.5.3`、Kotlin `2.5.0`（元数据 `2.5.0`，Kotlin 消费方须 `2.4+`，推荐 `2.5.0`）、`androidx-activity 1.13.0`、Maven Central `io.github.jichuo1:lumen-engine:1.6.6`；Java 字节码版本不变（`:core`/`:android` Java 8，其余四桥 Java 17）。
 > - **Central `1.2.0` 制品**：Kotlin 模块（`:compose`、`:meguviz-ui`）以 Kotlin `2.4.21`（元数据 `2.4.0`）编译，兼容 Kotlin `2.3+` 消费方。
-> - **当前 `main` 源码构建**：Gradle `9.9.4`、AGP `9.5.3`、Kotlin `2.5.0`（元数据 `2.5.0`，源码构建 Kotlin 消费方须 `2.4+`，推荐 `2.5.0`）、`androidx-activity 1.13.0`、Maven Central `io.github.jichuo1:lumen-engine:1.6.6`；Java 字节码版本不变（`:core`/`:android` Java 8，其余四桥 Java 17）。
-> - `meguviz-drawable-lumen` 已切换至 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack）；其暂未纳入当前 `centralBundle` 的唯一原因是该打包任务用 `-Pmeguviz.againstPublished=true` 针对 Central `1.0.0` 基础库构建，而 `:lumen` 依赖 `core 1.2.0` 起新增的 `BindingScope.claim`。源码构建请传 `-Pmeguviz.profile=bridges`。
+> - `meguviz-drawable-lumen` 已切换至 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack）；其暂未纳入当前 `centralBundle` 的唯一原因是该打包任务用 `-Pmeguviz.againstPublished=true` 针对 Central `1.0.0` 基础库构建，而 `:lumen` 依赖 `core 1.2.0+` 起新增的 `BindingScope.claim`。源码构建请传 `-Pmeguviz.profile=bridges`。
 > - 仓库通过 `-Pmeguviz.profile=host|android|bridges` 控制包含的子项目，默认 `host` 仅包含 `:core`。
 
 ## 2. 核心公开 API 签名速查
@@ -105,7 +105,7 @@
   - `RecipePainter(recipe, density, mirrorInRtl, state)`（`main` 上补齐非有限 DP 圆角与梯度坍塌安全跳过绘制）、`DrawableState(enabled, focused, pressed, hovered, selected, checked, activated)`
 - **`meguviz-android`（`io.github.jichuo1.meguviz.drawable.meguviz.android`）**
   - `MeguvizBinding.create(LifecycleScope, ResourceState)`（纯 owner 线程简写）
-  - `MeguvizBinding.create(LifecycleScope, ResourceState, BoundedMailbox, RegistrySource, long ownerEpoch)`（复用同一实例享同纪元共享 `BindingLease` + 双槽无锁 `PostedWork` 池快路径）
+  - `MeguvizBinding.create(LifecycleScope, ResourceState, BoundedMailbox, RegistrySource, long ownerEpoch)`（复用同一实例享同代次共享 `BindingLease` + 双槽无锁 `PostedWork` 池快路径）
   - `scope()`、`project()`、`density()`、`isActive()`、`sync()`、`begin(String key)`、`commit(Request, R, Installer<R>, Releaser<R>)`、`post(Request, R, Installer<R>, Releaser<R>, Listener)`、`close()`
 - **`meguviz-ui`（`io.github.jichuo1.meguviz.drawable.ui`）**
   - `const val BACKGROUND_PROPERTY = "background"`

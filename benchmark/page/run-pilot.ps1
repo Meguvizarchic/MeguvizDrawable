@@ -10,7 +10,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Serial,
     [Parameter(Mandatory=$true)][string]$Adb,
     [ValidateSet('pilot','confirmation')][string]$Phase = 'pilot',
-    [string]$CandidateVersion = '1.2.0',
+    [string]$CandidateVersion = '1.2.3',
     [switch]$UseMatchingInstalled
 )
 $ErrorActionPreference = 'Stop'

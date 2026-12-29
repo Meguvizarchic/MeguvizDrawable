@@ -4,7 +4,7 @@ plugins {
     signing
 }
 
-version = "1.2.0"
+version = "1.2.3"
 description = "Narrow bridge that gives Lumen surface bindings drawable-scope ownership, idempotent updates and release."
 
 android {

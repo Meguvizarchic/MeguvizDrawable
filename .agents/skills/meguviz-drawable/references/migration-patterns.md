@@ -1,6 +1,6 @@
 # MeguvizDrawable 迁移对照、快路径与排障
 
-本文档提供从旧绘制库、匿名 `RippleDrawable`、手写 padding/缓存方案迁移至 `MeguvizDrawable`（含 Central `1.2.0` 与标注 `[main/下版]` 的新能力）的前后对照、线程与所有权红线、常见排障及回退方案。
+本文档提供从旧绘制库、匿名 `RippleDrawable`、手写 padding/缓存方案迁移至 `MeguvizDrawable`（`1.2.3` 与历史 Central `1.2.0` 基线；标注 `[main/下版]` 的新能力包含于 `1.2.3`）的前后对照、线程与所有权注意、常见排障及回退方案。
 
 ## 1. 存量代码迁移与快路径范式
 
@@ -130,18 +130,18 @@ if (ticket.status() == FlightCache.Status.READY) {
 
 - **`MeguvizAndroid` 宿主**：
   - 纯主线程：`MeguvizBinding.create(viewScope.lifecycle(), viewScope.resources().state())`；
-  - 后台准备回主线程安装：五参 `create(..., mailbox, registrySource, epoch)`；**复用同一 `MeguvizBinding` 实例反复 `begin(key)`/`post(...)`**，自动命中同纪元共享 `BindingLease` 与双槽无锁 `PostedWork` 复用快路径（切忌每次刷新重建 `MeguvizBinding`）。
+  - 后台准备回主线程安装：五参 `create(..., mailbox, registrySource, epoch)`；**复用同一 `MeguvizBinding` 实例反复 `begin(key)`/`post(...)`**，自动命中同代次共享 `BindingLease` 与双槽无锁 `PostedWork` 复用快路径（不要每次刷新重建 `MeguvizBinding`）。
 - **`MeguvizUI` 宿主**：
-  - 同一个 `ViewRef` 可同时绑定背景与前景且零冲突，两者均自动跟踪 `(densityDpi, density)` 浮点密度变更：
+  - 同一个 `ViewRef` 可同时绑定背景与前景且无冲突，两者均自动跟踪 `(densityDpi, density)` 浮点密度变更：
     ```kotlin
     val bg = uiSession.bindRecipeBackground(viewRef)      // Central 1.2.0；与 LumenUiBridge 共享 "background" 互斥
-    val fg = uiSession.bindRecipeForeground(viewRef)      // [main/下版] API 23+ 走 foreground，API < 23 自动 no-op
+    val fg = uiSession.bindRecipeForeground(viewRef)      // [1.2.3] API 23+ 走 foreground，API < 23 自动 no-op
     bg.submit(cardRecipe)
     fg.submit(highlightBorderRecipe)
     ```
 - **`Lumen` 1.6.6 宿主（源码桥 `-Pmeguviz.profile=bridges`）**：
-  - 液态/磨砂表面：`LumenSurfaceBridge(scope, session, ownsSession = false)` + `bindSource(view, options, contentSource, enhancements)` `[main/下版]` + `reg.update(options, enhancements)`（共享会话**必须**传 `ownsSession = false`）；
-  - 棱镜玻璃：`LumenPrismBridge.attach(scope, session, ownsSession = false)` 或静态一次性 `LumenPrismBridge.bind(scope, view, palette, options, session, source)` `[main/下版]`。
+  - 液态/磨砂表面：`LumenSurfaceBridge(scope, session, ownsSession = false)` + `bindSource(view, options, contentSource, enhancements)` `[1.2.3]` + `reg.update(options, enhancements)`（共享会话**必须**传 `ownsSession = false`）；
+  - 棱镜玻璃：`LumenPrismBridge.attach(scope, session, ownsSession = false)` 或静态一次性 `LumenPrismBridge.bind(scope, view, palette, options, session, source)` `[1.2.3]`。
 
 ### 1.7 Compose 迁移与折叠屏/动态 DPI 应对
 
@@ -153,15 +153,15 @@ Box(modifier = Modifier.paint(painter, contentScale = ContentScale.FillBounds))
 
 - **动态密度 / 折叠屏切换**：`rememberRecipePainter`、`UiSession.bindRecipeBackground` 与 `UiSession.bindRecipeForeground` 自动随 `density` / `densityDpi` 重建 `RecipeDrawable`；纯 View 宿主手用 `RecipeDrawable.forView` / `RecipeRipples.forView` 时，应在 `onConfigurationChanged` 或检测到 `view.resources.displayMetrics.density` 变化时重建实例。
 
-## 2. 线程、所有权与防泄漏红线
+## 2. 线程、所有权与内存管理注意
 
-> **【头号避坑红线】绝不将 `Drawable` / `SlotBinding` / `Lumen*Bridge.Registration` 存入 `WeakHashMap<View, ...>`！**
-> `RecipeDrawable`（经 `Drawable.Callback`）、`SlotBinding`（经 `ViewSlots`）、`LumenSurfaceBridge.Registration` 与 `LumenPrismBridge.Registration` 均强引用目标 `View`。以 `View` 为弱键、上述对象为值会形成 `WeakHashMap.Entry → Value → View` 强引用环，导致整个 `Activity`/`View` 树永久无法 GC。请始终把生命周期交给 `BindingScope`/`UiSession`/`LifecycleScope` 托管，或将值包裹在 `WeakReference` 中。
+> **不要将 `Drawable` / `SlotBinding` / `Lumen*Bridge.Registration` 存入 `WeakHashMap<View, ...>`**
+> `RecipeDrawable`（经 `Drawable.Callback`）、`SlotBinding`（经 `ViewSlots`）、`LumenSurfaceBridge.Registration` 与 `LumenPrismBridge.Registration` 均强引用目标 `View`。以 `View` 为弱键、上述对象为值会形成 `WeakHashMap.Entry → Value → View` 强引用环，导致整个 `Activity`/`View` 树无法 GC。请将生命周期交给 `BindingScope`/`UiSession`/`LifecycleScope` 托管，或将值包裹在 `WeakReference` 中。
 
 | 对象 / 方法 | 线程限制 | 所有权与共享边界 |
 | --- | --- | --- |
 | `DrawingRecipe` / `ShapeSpec` / `FillSpec` / `StateColorList` / `RequestStamp` | 任意线程 | 完全不可变、按值比较，提为常量全局共享 |
-| `RecipeDrawable` / `RecipeRipples` 返回值 / `OwnedDrawableWrapper` | 仅创建（owner）线程 | **严禁多个 View 共用同一 Drawable 实例**；密度变化须新建 |
+| `RecipeDrawable` / `RecipeRipples` 返回值 / `OwnedDrawableWrapper` | 仅创建（owner）线程 | **不要在多个 View 间共用同一 Drawable 实例**；密度变化须新建 |
 | `RecipePainter` | 仅 Compose UI 线程 | 一对一拥有 `RecipeDrawable`；组合遗忘自动 `close()`，手动构造须自行 `close()` |
 | `BindingScope` / `SlotBinding` / `ViewSlots` / `Lumen*Bridge` | 仅创建（owner）线程（`LumenPrismBridge` 额外强制主 Looper） | `close()` 逆序释放并提升 Fatal `Error`，仅清除仍属自己的槽位 |
 | `FlightCache.request` / `peek` / `computeNow` / `clear` / `trimToWeight` | 线程安全 | `Ticket.cancel()` 与 `Subscriber` 回调在 owner 线程；终态后及时丢弃 `Ticket` 引用；勿在 `EvictionListener` 中直接 `recycle()` 在屏 Bitmap |

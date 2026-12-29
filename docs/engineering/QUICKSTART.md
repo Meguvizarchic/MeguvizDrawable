@@ -5,9 +5,9 @@
 - 纯 Java 部分：[`QuickStartSample.java`](../../core/src/test/java/io/github/jichuo1/meguviz/drawable/samples/QuickStartSample.java)，由 `:core:contractTest`（`gradlew check`）编译并运行，结果由 `CoreAdditionalContractTest.quickStartSampleRuns` 断言。
 - Android 部分：[`AndroidQuickStartSample.java`](../../android/src/androidTest/java/io/github/jichuo1/meguviz/drawable/android/samples/AndroidQuickStartSample.java)，由 `:android:assembleDebugAndroidTest` 随 Android 构建编译校验（不直接作为设备用例执行）。
 
-> **双轨发布边界提示**：
-> - **Maven Central `1.2.0`**（`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`）：包含 `DrawingRecipe.of(shape, fill)`、`withStroke`、`withMetrics`、`RecipeDrawable.forView`、`FlightCache`、`StateMatcherCache`、`ViewSlots.background/foreground` 及 3 座已发布桥接。
-> - **当前 `main`（下一版本新增）**：新增 `DrawingRecipe.of(shape, fill, stroke)`、`ShapeSpec.uniformRadius()`/`radiusAt(int)`、`CornerRadii.normalizeInto`、`FlightCache.clear()`/`trimToWeight(long)`、`RecipeRipples`、`ViewSlots.setBackgroundPreservingPadding`、`UiSession.bindRecipeForeground`、`LumenSurfaceBridge.bindSource` + `LumenSurfaceEnhancements` 与 `LumenPrismBridge`。以下标注 **`[main/下版]`** 的能力尚未包含在不可变的 Central `1.2.0` 制品中。
+> **版本说明**：
+> - **当前版本 `1.2.3`（`main`）**：在 `1.2.0` 基础上新增 `DrawingRecipe.of(shape, fill, stroke)`、`ShapeSpec.uniformRadius()`/`radiusAt(int)`、`CornerRadii.normalizeInto`、`FlightCache.clear()`/`trimToWeight(long)`、`RecipeRipples`、`ViewSlots.setBackgroundPreservingPadding`、`UiSession.bindRecipeForeground`、`LumenSurfaceBridge.bindSource` + `LumenSurfaceEnhancements` 与 `LumenPrismBridge`。
+> - **Maven Central 已发布基线 `1.2.0`**（`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`）：包含 `DrawingRecipe.of(shape, fill)`、`withStroke`、`withMetrics`、`RecipeDrawable.forView`、`FlightCache`、`StateMatcherCache`、`ViewSlots.background/foreground` 及 3 座已发布桥接，不含下方标注 **`[1.2.3]`** 的新增能力。
 
 ## 1 分钟接入
 
@@ -15,8 +15,10 @@
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
-    implementation("io.github.jichuo1.meguviz:meguviz-drawable-android") // 已传递包含 core，零 kotlin-stdlib
+    implementation("io.github.jichuo1.meguviz:meguviz-drawable-android:1.2.3") // 已传递包含 core，零 kotlin-stdlib
+    // 若对齐 Maven Central 已发布的 1.2.0 家族 BOM：
+    // implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
+    // implementation("io.github.jichuo1.meguviz:meguviz-drawable-android")
 }
 ```
 
@@ -28,7 +30,7 @@ DrawingRecipe card = DrawingRecipe.of(ShapeSpec.roundRect(Length.dp(16)), FillSp
 view.setBackground(RecipeDrawable.forView(view, card));
 ```
 
-- 在当前 `main` / 下一版本中，带描边配方推荐使用单次分配的 3 参工厂 `DrawingRecipe.of(shape, fill, stroke)`（避免 `of(...).withStroke(...)` 的中间对象），并优先将不变配方提为 `static final` 常量跨页面复用。
+- 在 `1.2.3` 中，带描边配方推荐使用单次分配的 3 参工厂 `DrawingRecipe.of(shape, fill, stroke)`（避免 `of(...).withStroke(...)` 的中间对象），并优先将不变配方提为 `static final` 常量跨页面复用。
 - `RecipeDrawable.forView(view, recipe)` 等价于 `new RecipeDrawable(recipe, view.getResources().getDisplayMetrics().density)`：仅在调用时读取一次 View 自身资源密度，不安装监听器也不缓存实例；配置或折叠屏密度变化后需新建实例（Compose 的 `rememberRecipePainter` 与 MeguvizUI 的 `bindRecipeBackground` / `bindRecipeForeground` 会自动感知密度变更）。
 - `DrawingRecipe.of` 复用私有默认 `LayoutMetrics` 常量，只分配返回的 recipe 对象；直接调用四参构造器配合公开 `LayoutMetrics.unspecified()` 会额外分配一个 `LayoutMetrics`（宿主 JVM 分配探针实测 `32 B` vs `96 B`，见 [PERFORMANCE_GUIDE.md](PERFORMANCE_GUIDE.md)）。
 
@@ -49,7 +51,7 @@ return DrawingRecipe.of(ShapeSpec.roundRect(Length.dp(12)), FillSpec.statefulSol
 - 线性渐变：`FillSpec.linearGradient(startX, startY, endX, endY, colors, stops)`，端点与停靠点采用相对边界的 `[0, 1]` 坐标（2..64 个停靠点）。
 - 尺寸单位：`Length.px`、`Length.dp` 或 `Length.boundsFraction(value, axis)`；`dp` 在构造 `RecipeDrawable` 时按当前密度换算。
 
-## 水波纹与轮廓、保留 Padding（`[main/下版]`）
+## 水波纹与轮廓、保留 Padding（`[1.2.3]`）
 
 - **水波纹 + `clipToOutline` / `elevation` 阴影**：`RecipeDrawable.getOutline()` 为维持 `1.0.0` 视觉契约故意返回空轮廓（alpha `0`）；需要按形状裁剪或投射平台阴影并叠加标准水波纹时，直接用 `RecipeRipples` 而非手写匿名 `RippleDrawable` 子类：
   ```java
@@ -74,17 +76,17 @@ FlightCache.<String, Bitmap>builder(workers, new MainThreadPoster())
 ```
 
 - `request` 返回 `READY` 时走无锁 `0 B` 快路径且**不会回调 `onReady`**，必须当场读取 `ticket.value()`；`STARTED` 或 `JOINED` 会在所有者线程回调一次（除非取消、代次过期或缓存关闭）。
-- 收到系统 `onTrimMemory` 时，在 `[main/下版]` 可直接调用 `trimToWeight(targetBytes)` 或 `clear()` 原地裁剪，保留在途工作而不关闭缓存。完整语义见 [FLIGHT_CACHE.md](FLIGHT_CACHE.md)。
+- 收到系统 `onTrimMemory` 时，在 `[1.2.3]` 可直接调用 `trimToWeight(targetBytes)` 或 `clear()` 原地裁剪，保留在途工作而不关闭缓存。完整语义见 [FLIGHT_CACHE.md](FLIGHT_CACHE.md)。
 
-## 常见笨拙写法 vs 推荐快路径
+## 常见误区与推荐写法
 
-| 场景 | 避免（笨拙/旧写法） | 推荐快路径 |
+| 场景 | 不推荐写法 | 推荐写法 |
 | --- | --- | --- |
-| 带描边配方 | `new DrawingRecipe(s, f, st, LayoutMetrics.unspecified())` 或每次现建 | `static final` 复用 + `DrawingRecipe.of(s, f, st)` `[main/下版]` |
-| 保 Padding 切背景 | 手读 `paddingLeft/Right` 后 `setPadding(...)`（破坏 RTL） | `ViewSlots.setBackgroundPreservingPadding(view, bg)` `[main/下版]` 或 `ViewSlots.background(..., PRESERVE_HOST)` |
-| 水波纹 + 轮廓阴影 | 匿名 `RippleDrawable` 覆写 `getOutline` | `RecipeRipples.forView(...)` / `maskOnlyForView(...)` `[main/下版]` |
-| 缓存低内存清理 | 加锁 `close()` 旧 `FlightCache` 再整实例重建 | `cache.trimToWeight(cap)` / `cache.clear()` `[main/下版]` |
-| 关联 View 与绑定 | 把 `Drawable` / `SlotBinding` / 桥句柄存进 `WeakHashMap<View, ...>` | **严禁（反向强引用泄漏环）**；交由 `BindingScope` / `UiSession` / `LifecycleScope` 托管 |
+| 带描边配方 | `new DrawingRecipe(s, f, st, LayoutMetrics.unspecified())` 或每次现建 | `static final` 复用 + `DrawingRecipe.of(s, f, st)` `[1.2.3]` |
+| 保 Padding 切背景 | 手读 `paddingLeft/Right` 后 `setPadding(...)`（破坏 RTL） | `ViewSlots.setBackgroundPreservingPadding(view, bg)` `[1.2.3]` 或 `ViewSlots.background(..., PRESERVE_HOST)` |
+| 水波纹 + 轮廓阴影 | 匿名 `RippleDrawable` 覆写 `getOutline` | `RecipeRipples.forView(...)` / `maskOnlyForView(...)` `[1.2.3]` |
+| 缓存低内存清理 | 加锁 `close()` 旧 `FlightCache` 再整实例重建 | `cache.trimToWeight(cap)` / `cache.clear()` `[1.2.3]` |
+| 关联 View 与绑定 | 把 `Drawable` / `SlotBinding` / 桥句柄存进 `WeakHashMap<View, ...>` | 会形成反向强引用环导致内存泄漏；应交由 `BindingScope` / `UiSession` / `LifecycleScope` 托管 |
 
 ## `1.0.0` 至 `1.2.0` / `main` 便捷 API 迁移
 
