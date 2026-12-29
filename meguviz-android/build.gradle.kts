@@ -4,7 +4,7 @@ plugins {
     signing
 }
 
-version = "1.2.0"
+version = "1.2.3"
 description = "Binds Meguviz drawable scopes to MeguvizAndroid lifecycle, resource and frame-scheduling authorities."
 
 android {

@@ -5,7 +5,7 @@ plugins {
     signing
 }
 
-version = "1.2.0"
+version = "1.2.3"
 description = "Compose Painter and state helpers that render Meguviz drawing recipes through the Android drawable backend."
 
 android {

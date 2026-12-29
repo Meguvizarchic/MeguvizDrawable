@@ -64,16 +64,16 @@ Windows PowerShell 亦保留等价脚本：`benchmark/run-flightcache-probe.ps1`
   - `wide20`（`K=20, R=9`，64-bit bitmask）：`46.47 ms → 12.51 ms`（**`3.71×`**）
   - `budgetFallback`（`K=16, R=65`，64-bit bitmask）：`634.86 ms → 3.49 ms`（**`181.9×`**）
 
-### 3. `MeguvizBinding` + `BindingScope`：`EpochSnapshot` + 同纪元共享 `BindingLease` + 双槽无锁池（`BindingPostAllocationProbe`）
+### 3. `MeguvizBinding` + `BindingScope`：`EpochSnapshot` + 同代次共享 `BindingLease` + 双槽无锁池（`BindingPostAllocationProbe`）
 
 核心优化：
-- **`core` 侧 `RequestStamp.EpochSnapshot`**：同纪元内共享不可变快照，`RequestStamp` 由 `64 B → 32 B`，`BindingScope.commit()` 正常路径降为单次引用比较；
-- **`meguviz-android` 侧同纪元共享 `BindingLease`**：同一 attach/rebind/resource/theme 纪元复用单张 `BindingLease` 与 `WorkToken`；
-- **`meguviz-android` 侧双槽无锁 `PostedWork` + `ReleaseWork` 池**：`AtomicReferenceFieldUpdater` 无 ABA 复用，预绑固定 `releaseTask`，`volatile boolean closed` 终态防残留；`commit()` 直接核对双门禁省去闭包/数组分配。
+- **`core` 侧 `RequestStamp.EpochSnapshot`**：同代次内共享不可变快照，`RequestStamp` 由 `64 B → 32 B`，`BindingScope.commit()` 正常路径降为单次引用比较；
+- **`meguviz-android` 侧同代次共享 `BindingLease`**：同一 attach/rebind/resource/theme 代次复用单张 `BindingLease` 与 `WorkToken`；
+- **`meguviz-android` 侧双槽无锁 `PostedWork` + `ReleaseWork` 池**：`AtomicReferenceFieldUpdater` 无 ABA 复用，预绑固定 `releaseTask`，`volatile boolean closed` 终态防残留；`commit()` 直接执行双重校验省去闭包/数组分配。
 
 结果（OpenJDK `17.0.21.1` Linux `amd64`，`200,000` 次/场景，配合同轮 `MeguvizAndroid` 运行时）：
 
-| 路径 | 2026-11-07 改前 (default / raw) | 2026-11-07 投影缓存 (default / raw) | **Round 2 当前 `main` (default / raw)** | Round 2 耗时 (default / raw) |
+| 路径 | 2026-11-07 改前 (default / raw) | 2026-11-07 投影缓存 (default / raw) | **1.2.3 当前 `main` (default / raw)** | 1.2.3 耗时 (default / raw) |
 | --- | --- | --- | --- | --- |
 | `project()` | `32 / 104 B` | `0 / 0 B` | **`0.000 / 0.000 B`** | `75.3 / 36.7 ns` |
 | `begin()` | `352 / 456 B` | `328 / 328 B` | **`64.000 / 64.000 B`** | `219.6 / 133.3 ns` |
@@ -84,7 +84,7 @@ Windows PowerShell 亦保留等价脚本：`benchmark/run-flightcache-probe.ps1`
 ### 4. 模型构造、哈希与 `RecipeDrawable` / 桥接零分配快路径
 
 - **不可变模型（`ModelProbe`，OpenJDK `17.0.21.1` Linux `amd64` 7 轮中位数）**：
-  - `DrawingRecipe.of(shape, fill)`：`32.0 B`（四参构造器配合 `LayoutMetrics.unspecified()` 为 `96.0 B`）；`[main]` 新增 3 参 `DrawingRecipe.of(shape, fill, stroke)` 省去 `of().withStroke()` 的中间对象；`FillSpec.solid(c)` 为 `56.0 B`；
+  - `DrawingRecipe.of(shape, fill)`：`32.0 B`（四参构造器配合 `LayoutMetrics.unspecified()` 为 `96.0 B`）；`1.2.3` 新增 3 参 `DrawingRecipe.of(shape, fill, stroke)` 省去 `of().withStroke()` 的中间对象；`FillSpec.solid(c)` 为 `56.0 B`；
   - 惰性确定性 `hashCode()`：`0.126 ns`；等值非同一键 `HashMap.get`：`134.99 ns`；`ShapeSpec.uniformRadius()` / `radiusAt(int)` 与 `CornerRadii.normalizeInto(...)` 零拷贝。
 - **`RecipeDrawable` 结构减负**：
   - 无描边时 `strokePaint = null`（惰性，零多余 `Paint`）；
@@ -102,7 +102,7 @@ Windows PowerShell 亦保留等价脚本：`benchmark/run-flightcache-probe.ps1`
 - `2026-11-08-model-probe/model-probe.csv`：重复 `hashCode()` `29.3 ns → 0.049 ns`，`HashMap.get` `106.3 ns → 85.5 ns`，`FillSpec.solid` `80 B → 56 B`，`DrawingRecipe.of` `32 B` vs `96 B`。
 - `2026-11-08-flightcache-hit/fc-hit-probe.csv`：锁内 10 项计数器去原子后单线程 `peek` `6.64 → 5.29 ns`、`request` `10.06 → 9.65 ns`。
 
-## 平台渲染与模块独立性红线
+## 平台渲染与模块独立性约束
 
 - `RecipeDrawable` 的 `ConstantState`/`mutate`、Paint/Path 惰性复用与 `PreparedMatcher` 符合平台 copy-on-write 原则；非 uniform 圆角依赖 `drawPath` 光栅化；复杂模糊/液态折射与 `RenderEffect`/`RuntimeShader` 交由 Lumen，基础库保持纯 Java 8 且不引入 `BlurMaskFilter`、RenderScript、AndroidX 或 `kotlin-stdlib`。
 - `:core`（默认 `host` profile）零 Android 与兄弟库依赖；`:android`（`-Pmeguviz.profile=android`）零 Kotlin 与 Compose 依赖；四座可选桥接（`-Pmeguviz.profile=bridges`）仅单向依赖基础库与各自上游，见 [BRIDGES.md](BRIDGES.md)。

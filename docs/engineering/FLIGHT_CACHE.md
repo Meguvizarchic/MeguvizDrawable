@@ -2,7 +2,7 @@
 
 `io.github.jichuo1.meguviz.drawable.cache.FlightCache`（位于 `meguviz-drawable-core:1.2.0`）将昂贵、纯计算、可跨所有者共享的结果（如背景 tile）交由后台工作线程生产，同时确保：绘制路径无锁只读内存、同键并发只生产一次、过期或取消的结果不送达无关所有者，且条目、权重与在途飞行数均有明确上限。Android 侧配套的 `MainThreadPoster`（共享静态主线程 `Handler` 投递）与 `BitmapWeigher`（按分配字节计重，已回收返回 `0`）位于 `meguviz-drawable-android:1.2.0`。
 
-> **双轨说明**：`FlightCache` 核心能力已包含于 Maven Central `1.2.0`；`clear()`、`trimToWeight(long)` 及下述无锁热读 / `Ticket` 合并 `Sub` 单对象优化位于当前 `main`（将在下一发布版本上线 Central）。
+> **版本说明**：`FlightCache` 核心能力已包含于 Maven Central `1.2.0`；`clear()`、`trimToWeight(long)` 及下述无锁热读 / `Ticket` 合并 `Sub` 单对象优化包含在 **`1.2.3`**（`main`）中。
 
 ## 核心契约
 
@@ -72,7 +72,7 @@ when (ticket.status()) {
 
 关键注意事项：
 - 同 key 替换提交时，先 `request` 注册新订阅（保留已有在途飞行）再 `cancel()` 旧票据。
-- `releaser` 仅在结果未能安装时被调用，此时 `FlightCache` 仍可能持有同一实例并供其他订阅者读取，因此 `releaser` 绝不可销毁共享值 `V`（缓存侧资源释放应统一放在 `EvictionListener`）。
+- `releaser` 仅在结果未能安装时被调用，此时 `FlightCache` 仍可能持有同一实例并供其他订阅者读取，因此 `releaser` 不应销毁共享值 `V`（缓存侧资源释放应统一放在 `EvictionListener`）。
 - `Ticket.cancel()` 与 `scope.close()` 只解除订阅关系，缓存生命周期由 `FlightCache.close()` 独立控制。
 
 ## 执行器失败回滚、锁粒度与引用释放

@@ -11,7 +11,7 @@ import java.security.MessageDigest
 
 plugins { id("com.android.application") }
 
-val candidateVersion = providers.gradleProperty("drawable.candidateVersion").orElse("1.2.0").get()
+val candidateVersion = providers.gradleProperty("drawable.candidateVersion").orElse("1.2.3").get()
 
 android {
     namespace = "io.github.jichuo1.meguviz.drawable.pagebench"

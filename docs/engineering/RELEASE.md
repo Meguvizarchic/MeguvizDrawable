@@ -1,19 +1,19 @@
 # 发布到 Maven Central
 
-## 制品发布状态（双轨口径）
+## 制品发布状态
 
-| 制品 | Central 已发布版本 | Central 状态 | 当前 `main`（下一版本预备）说明 |
+| 制品 | Central 已发布版本 | Central 状态 | 当前仓库 `1.2.3`（`main`）说明 |
 | --- | --- | --- | --- |
-| `meguviz-drawable-core` | `1.0.0`、`1.2.0` | **已发布**（`1.2.0` 纳入 `meguviz-bom:1.2.0`） | `main` 增量：`DrawingRecipe.of(s,f,st)`、`ShapeSpec.uniformRadius/radiusAt`、`CornerRadii.normalizeInto`、`FlightCache.clear/trimToWeight` 及无锁/40 B `Ticket`/3 层 `StateMatcher`/`EpochSnapshot` 优化 |
-| `meguviz-drawable-android` | `1.0.0`、`1.2.0` | **已发布**（`1.2.0` 纳入 `meguviz-bom:1.2.0`） | `main` 增量：`RecipeRipples`、`ViewSlots.setBackgroundPreservingPadding` 与 `RecipeDrawable` 惰性/零数组优化 |
-| `meguviz-drawable-compose` | `1.2.0` | **已发布**（纳入 `meguviz-bom:1.2.0`） | `main` 增量：`RecipePainter` 极端几何安全守卫；工具链升至 Kotlin `2.5.0`（metadata `2.5.0`） |
-| `meguviz-drawable-meguviz-android` | `1.2.0` | **已发布**（纳入 `meguviz-bom:1.2.0`） | 零公开 ABI 变更；`main` 内部落地同纪元共享 `BindingLease` 与双槽无锁 `PostedWork` 池 |
-| `meguviz-drawable-meguviz-ui` | `1.2.0` | **已发布**（纳入 `meguviz-bom:1.2.0`） | `main` 增量：`FOREGROUND_PROPERTY`、`RecipeForeground`、`UiSession.bindRecipeForeground` 与复合密度追踪 |
-| `meguviz-drawable-lumen` | — | **未入 Central（仅源码构建）** | 已切至 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack）；当前未入 `centralBundle` 仅因 `againstPublished=true` 对齐 Central `1.0.0` 基础库，而 `:lumen` 依赖 `core 1.2.0` 新增的 `BindingScope.claim`（见根 `build.gradle.kts`） |
+| `meguviz-drawable-core` | `1.0.0`、`1.2.0` | **已发布**（`1.2.0` 纳入 `meguviz-bom:1.2.0`） | `1.2.3` 增量：`DrawingRecipe.of(s,f,st)`、`ShapeSpec.uniformRadius/radiusAt`、`CornerRadii.normalizeInto`、`FlightCache.clear/trimToWeight` 及无锁/40 B `Ticket`/3 层 `StateMatcher`/`EpochSnapshot` 优化 |
+| `meguviz-drawable-android` | `1.0.0`、`1.2.0` | **已发布**（`1.2.0` 纳入 `meguviz-bom:1.2.0`） | `1.2.3` 增量：`RecipeRipples`、`ViewSlots.setBackgroundPreservingPadding` 与 `RecipeDrawable` 惰性/零数组优化 |
+| `meguviz-drawable-compose` | `1.2.0` | **已发布**（纳入 `meguviz-bom:1.2.0`） | `1.2.3` 增量：`RecipePainter` 极端几何安全检查；工具链升至 Kotlin `2.5.0`（metadata `2.5.0`） |
+| `meguviz-drawable-meguviz-android` | `1.2.0` | **已发布**（纳入 `meguviz-bom:1.2.0`） | 零公开 ABI 变更；`1.2.3` 内部实现同代次共享 `BindingLease` 与双槽无锁 `PostedWork` 池 |
+| `meguviz-drawable-meguviz-ui` | `1.2.0` | **已发布**（纳入 `meguviz-bom:1.2.0`） | `1.2.3` 增量：`FOREGROUND_PROPERTY`、`RecipeForeground`、`UiSession.bindRecipeForeground` 与复合密度追踪 |
+| `meguviz-drawable-lumen` | — | **未入 Central（仅源码构建）** | 已切至 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack）；当前未入 `centralBundle` 仅因 `againstPublished=true` 对齐 Central `1.0.0` 基础库，而 `:lumen` 依赖 `core 1.2.0+` 新增的 `BindingScope.claim`（见根 `build.gradle.kts`） |
 
-> **版本规则**：Maven Central 已发布的版本不可修改或覆盖（`1.1.0` 从未发布，已被 `1.2.0` 取代）。当前 `main` 上新增的公开 API 与字节变化必须递增各子模块 `build.gradle.kts` 中的版本号（例如 `1.2.1` 或 `1.3.0`，同步决定下一版 `:lumen` 是否改以 `1.2.0+` 基础库进入 Central 打包），再生成新的上传包。
+> **版本规则**：Maven Central 已发布的版本不可修改或覆盖（`1.1.0` 从未发布，已被 `1.2.0` 取代）。当前仓库 6 个子模块均已提升至不可变版本 **`1.2.3`**（同步决定是否将 `:lumen` 改以 `1.2.0+` 基础库进入 Central 打包）。
 
-## 生成后续发布上传包（示例：`1.2.1+` / `1.3.0+`）
+## 生成发布上传包（`1.2.3`）
 
 前提：JDK `17`、Android SDK `37`、可访问 `google()` 与 `mavenCentral()` 的网络环境（无需 JitPack）、系统 `gpg` 配置发布密钥且公钥已上传 keyserver。签名口令由 `gpg-agent` 弹窗询问，禁止写入构建参数。
 

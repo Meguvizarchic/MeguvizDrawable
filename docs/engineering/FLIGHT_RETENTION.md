@@ -19,8 +19,8 @@ Ticket → owner → cache
 ## 现行实现与清理方案（当前 `main`）
 
 1. **`Ticket` 与订阅节点合二为一（单对象侵入式链表）**：`STARTED` / `JOINED` 票据自身即侵入式双向链表节点（`prevOrValue` / `next` / `linked`），消除独立 `Sub` 对象；私有 `Flight<K, V>` 直接实现 `Cancellation, Runnable`（`task = this`），消除匿名 `Runnable` 闭包。
-2. **`READY` / `REJECTED_*` 票据置空 `owner` 与共享复用**：`CacheEntry` 预缓存 `readyTicket`、`REJECTED_CAPACITY`/`REJECTED_CLOSED` 使用静态共享票据，其 `owner = null`、`subscription = null`（命中与拒收路径 `0 B` 分配且绝不保留缓存引用）。
-3. **全部终态彻底断开 `Ticket` 出边**：在 `cancel()`、`deliver()` 的 `finally`、`close()`、执行器失败回滚与投递失败路径中，于锁内将 `ticket.subscriber`、`ticket.flight`、`ticket.prevOrValue` 与 `ticket.next` 全部置为 `null`（绝不滞留双向链表邻居、用户订阅者或 `Flight`）；`deliver()` 在锁内将 `subscriber` 读入局部变量后在锁外回调。
+2. **`READY` / `REJECTED_*` 票据置空 `owner` 与共享复用**：`CacheEntry` 预缓存 `readyTicket`、`REJECTED_CAPACITY`/`REJECTED_CLOSED` 使用静态共享票据，其 `owner = null`、`subscription = null`（命中与拒收路径 `0 B` 分配且不保留缓存引用）。
+3. **全部终态断开 `Ticket` 出边**：在 `cancel()`、`deliver()` 的 `finally`、`close()`、执行器失败回滚与投递失败路径中，于锁内将 `ticket.subscriber`、`ticket.flight`、`ticket.prevOrValue` 与 `ticket.next` 全部置为 `null`（不滞留双向链表邻居、用户订阅者或 `Flight`）；`deliver()` 在锁内将 `subscriber` 读入局部变量后在锁外回调。
 4. **全部终态断开 `Flight` 出边**：在 `run()`、执行器失败回滚、`computeNow` 取代、`close()` 与 `dropOneAbandoned()` 中清空 `flight.producer = null` 与 `flight.ownerCache = null`（`run()` 已在锁内将 `producer` 读入局部变量）。
 5. **`deliver()` 增加 `closed` 校验**：若缓存在投递入队后关闭，执行 `deliver()` 时直接丢弃并计入 `droppedStale`。
 
