@@ -10,7 +10,15 @@ package io.github.jichuo1.meguviz.drawable.model;
 
 import java.util.Arrays;
 
-/** Immutable built-in shapes. Rounded corners use TL, TR, BR, BL x/y pairs. */
+/**
+ * Immutable, value-comparable built-in shapes ({@link Kind#RECTANGLE}, {@link Kind#ELLIPSE},
+ * {@link Kind#ROUND_RECT}).
+ *
+ * <p>Rounded corners use eight components in {@code (TLx, TLy, TRx, TRy, BRx, BRy, BLx, BLy)}
+ * order. Uniform rounded rectangles created via {@link #roundRect(Length)} (or eight equal
+ * components) take a zero-array, zero-{@code Path} rendering fast path in {@code RecipeDrawable}
+ * and produce convex {@code Outline} geometry in {@code RecipeRipples}.</p>
+ */
 public final class ShapeSpec {
     public enum Kind { RECTANGLE, ELLIPSE, ROUND_RECT }
     private static final Length[] NO_RADII = new Length[0];
@@ -42,11 +50,26 @@ public final class ShapeSpec {
     }
     public static ShapeSpec rectangle() { return new ShapeSpec(Kind.RECTANGLE, null, NO_RADII); }
     public static ShapeSpec ellipse() { return new ShapeSpec(Kind.ELLIPSE, null, NO_RADII); }
+    /**
+     * Creates a uniform rounded rectangle where all eight corner components equal {@code radius}.
+     * Enables the zero-array, zero-{@code Path} fast path on Android Canvas.
+     *
+     * @throws NullPointerException if {@code radius} is null
+     * @throws IllegalArgumentException if {@code radius.value() < 0}
+     */
     public static ShapeSpec roundRect(Length radius) {
         if (radius == null) throw new NullPointerException("radius");
         if (radius.value() < 0) throw new IllegalArgumentException("negative radius");
         return new ShapeSpec(Kind.ROUND_RECT, radius, null);
     }
+    /**
+     * Creates a rounded rectangle from eight non-negative corner components in
+     * {@code (TLx, TLy, TRx, TRy, BRx, BRy, BLx, BLy)} order. Automatically collapses to the
+     * uniform fast path if all eight components are equal.
+     *
+     * @throws NullPointerException if any component is null
+     * @throws IllegalArgumentException if {@code radii} is null, length != 8, or any component is negative
+     */
     public static ShapeSpec roundRect(Length... radii) {
         if (radii == null || radii.length != 8) {
             throw new IllegalArgumentException("eight corner components required");
@@ -68,15 +91,21 @@ public final class ShapeSpec {
         return new ShapeSpec(Kind.ROUND_RECT, null, copy);
     }
     public Kind kind() { return kind; }
-    /** Returns the uniform corner radius when this is a uniform rounded rectangle, otherwise null. */
+    /** Returns the uniform corner radius when this is a uniform rounded rectangle (zero-copy), otherwise null. */
     public Length uniformRadius() { return uniformRadius; }
-    /** Returns the corner radius component at {@code index} in [0, 7] without copying. */
+    /**
+     * Returns the corner radius component at {@code index} in {@code [0, 7]} without allocating an
+     * array copy. Prefer this or {@link #uniformRadius()} over {@link #radii()} in hot paths.
+     *
+     * @throws IndexOutOfBoundsException if not {@link Kind#ROUND_RECT} or {@code index} is out of {@code [0, 7]}
+     */
     public Length radiusAt(int index) {
         if (kind != Kind.ROUND_RECT || index < 0 || index >= 8) {
             throw new IndexOutOfBoundsException("index: " + index);
         }
         return uniformRadius != null ? uniformRadius : radii[index];
     }
+    /** Returns a defensive copy of the eight corner components (or an empty array for non-rounded shapes). */
     public Length[] radii() {
         if (uniformRadius != null) {
             Length r = uniformRadius;

@@ -37,6 +37,19 @@ public final class ViewSlots {
 
     private ViewSlots() {}
 
+    /**
+     * Returns a {@link SlotBinding.Slot} backed by {@code view}'s background property.
+     *
+     * <p>With {@link PaddingPolicy#PRESERVE_HOST}, writes preserve both absolute and RTL relative
+     * padding families (delegating to {@link #setBackgroundPreservingPadding(View, Drawable)}).
+     * Never store the returned slot or its {@link SlotBinding} as a value in a
+     * {@code WeakHashMap<View, ...>} keyed by {@code view}; register it on a {@code BindingScope}
+     * instead so teardown clears the reference cleanly.</p>
+     *
+     * @param view target View; must be accessed on its owner (main) thread
+     * @param policy how to handle the View's existing padding when writing the background
+     * @throws NullPointerException if {@code view} or {@code policy} is null
+     */
     public static SlotBinding.Slot<Drawable> background(View view, PaddingPolicy policy) {
         if (view == null) throw new NullPointerException("view");
         if (policy == null) throw new NullPointerException("policy");
@@ -44,9 +57,18 @@ public final class ViewSlots {
     }
 
     /**
-     * Installs {@code background} on {@code view} while preserving the View's existing padding.
-     * Restores with the setter family the host originally used (relative or absolute) and skips
-     * the restore when {@code setBackground} left the padding unchanged.
+     * One-shot fast path that installs {@code background} on {@code view} while preserving the
+     * View's existing padding (avoiding hand-written {@code getPaddingLeft/Right} +
+     * {@code setPadding} calls that break RTL {@code paddingStart/End}).
+     *
+     * <p>Restores with the setter family the host originally used (relative or absolute) and skips
+     * the restore when {@code setBackground} left the padding unchanged. Use {@link #background}
+     * with a {@link SlotBinding} instead when you also need host-replacement detection or automatic
+     * scoped cleanup.</p>
+     *
+     * @param view target View; call on the View's owner (main) thread
+     * @param background drawable to install, or {@code null} to clear the background
+     * @throws NullPointerException if {@code view} is null
      */
     public static void setBackgroundPreservingPadding(View view, Drawable background) {
         if (view == null) throw new NullPointerException("view");
@@ -67,7 +89,14 @@ public final class ViewSlots {
         }
     }
 
-    /** Requires API 23; earlier platforms have no public foreground property. */
+    /**
+     * Returns a {@link SlotBinding.Slot} backed by {@code view}'s foreground property without
+     * modifying View padding. Requires API 23; earlier platforms have no public foreground property.
+     *
+     * @param view target View; call on the View's owner (main) thread
+     * @throws NullPointerException if {@code view} is null
+     * @throws UnsupportedOperationException on platforms below API 23
+     */
     public static SlotBinding.Slot<Drawable> foreground(View view) {
         if (view == null) throw new NullPointerException("view");
         if (Build.VERSION.SDK_INT < 23) throw new UnsupportedOperationException("foreground requires API 23");

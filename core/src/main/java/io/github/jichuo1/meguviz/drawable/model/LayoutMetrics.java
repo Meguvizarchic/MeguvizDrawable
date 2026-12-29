@@ -8,12 +8,25 @@
 
 package io.github.jichuo1.meguviz.drawable.model;
 
-/** Fixed pixel metrics; an intrinsic dimension of -1 means unspecified. */
+/**
+ * Immutable fixed pixel metrics for a {@link DrawingRecipe}; an intrinsic dimension of {@code -1}
+ * means unspecified.
+ *
+ * <p>The current Android Canvas backend ({@code RecipeDrawable}) requires all four
+ * {@code opticalInset*} values to be {@code 0} and rejects non-zero optical insets at construction.
+ * When default metrics suffice, prefer {@link DrawingRecipe#of(ShapeSpec, FillSpec)} or
+ * {@link DrawingRecipe#of(ShapeSpec, FillSpec, StrokeSpec)} over allocating
+ * {@link #unspecified()}.</p>
+ */
 public final class LayoutMetrics {
     private final int intrinsicWidth, intrinsicHeight, minimumWidth, minimumHeight;
     private final int paddingLeft, paddingTop, paddingRight, paddingBottom;
     private final int opticalInsetLeft, opticalInsetTop, opticalInsetRight, opticalInsetBottom;
 
+    /**
+     * @throws IllegalArgumentException if intrinsic dimensions are less than {@code -1} or any
+     *         minimum dimension, padding, or optical inset is negative
+     */
     public LayoutMetrics(int intrinsicWidth, int intrinsicHeight, int minimumWidth, int minimumHeight,
             int paddingLeft, int paddingTop, int paddingRight, int paddingBottom,
             int opticalInsetLeft, int opticalInsetTop, int opticalInsetRight, int opticalInsetBottom) {

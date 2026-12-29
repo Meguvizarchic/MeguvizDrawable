@@ -14,36 +14,50 @@ package io.github.jichuo1.meguviz.drawable.binding;
  * computed under it into an installation.
  */
 public final class RequestStamp {
-    private final long scopeId;
-    private final String key;
-    private final long requestId;
-    private final long ownerEpoch;
-    private final long bindingEpoch;
-    private final long environmentVersion;
-    private final BindingEnvironment environment;
+    /**
+     * Immutable, host-free epoch state shared across all stamps issued within one bound epoch of
+     * a {@link BindingScope}, halving per-request stamp allocation (64 B -> 32 B) and enabling
+     * single-reference epoch comparison in {@link BindingScope#commit}.
+     */
+    static final class EpochSnapshot {
+        final long scopeId;
+        final long ownerEpoch;
+        final long bindingEpoch;
+        final long environmentVersion;
+        final BindingEnvironment environment;
 
-    RequestStamp(long scopeId, String key, long requestId, long ownerEpoch, long bindingEpoch,
-            long environmentVersion, BindingEnvironment environment) {
-        this.scopeId = scopeId;
-        this.key = key;
-        this.requestId = requestId;
-        this.ownerEpoch = ownerEpoch;
-        this.bindingEpoch = bindingEpoch;
-        this.environmentVersion = environmentVersion;
-        this.environment = environment;
+        EpochSnapshot(long scopeId, long ownerEpoch, long bindingEpoch,
+                long environmentVersion, BindingEnvironment environment) {
+            this.scopeId = scopeId;
+            this.ownerEpoch = ownerEpoch;
+            this.bindingEpoch = bindingEpoch;
+            this.environmentVersion = environmentVersion;
+            this.environment = environment;
+        }
     }
 
-    long scopeId() { return scopeId; }
+    private final EpochSnapshot snapshot;
+    private final String key;
+    private final long requestId;
+
+    RequestStamp(EpochSnapshot snapshot, String key, long requestId) {
+        this.snapshot = snapshot;
+        this.key = key;
+        this.requestId = requestId;
+    }
+
+    EpochSnapshot snapshot() { return snapshot; }
+    long scopeId() { return snapshot.scopeId; }
     public String key() { return key; }
     public long requestId() { return requestId; }
-    public long ownerEpoch() { return ownerEpoch; }
-    public long bindingEpoch() { return bindingEpoch; }
+    public long ownerEpoch() { return snapshot.ownerEpoch; }
+    public long bindingEpoch() { return snapshot.bindingEpoch; }
     /** Counts every environment change, so a change and its reversal still invalidate. */
-    long environmentVersion() { return environmentVersion; }
-    public BindingEnvironment environment() { return environment; }
+    long environmentVersion() { return snapshot.environmentVersion; }
+    public BindingEnvironment environment() { return snapshot.environment; }
 
     @Override public String toString() {
-        return "RequestStamp{key=" + key + ", request=" + requestId + ", ownerEpoch=" + ownerEpoch
-                + ", bindingEpoch=" + bindingEpoch + ", " + environment + '}';
+        return "RequestStamp{key=" + key + ", request=" + requestId + ", ownerEpoch=" + snapshot.ownerEpoch
+                + ", bindingEpoch=" + snapshot.bindingEpoch + ", " + snapshot.environment + '}';
     }
 }

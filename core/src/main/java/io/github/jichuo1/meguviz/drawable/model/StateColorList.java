@@ -12,7 +12,14 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.RandomAccess;
 
-/** Immutable ordered state-to-color rules. A color may contain any ARGB bits. */
+/**
+ * Immutable ordered state-to-color rules. A color may contain any ARGB bits.
+ *
+ * <p>Rules are evaluated strictly in declaration order (first match wins); unlike AOSP
+ * {@code StateListDrawable}, there is no second wildcard pass. Place an empty
+ * {@code new StateSpec()} rule last if you want a catch-all entry, or rely on
+ * {@link FillSpec#statefulSolid(StateColorList, int)}'s {@code fallbackColor}.</p>
+ */
 public final class StateColorList {
     private static final StateSpec[] NO_SPECS = new StateSpec[0];
     private static final int[] NO_COLORS = new int[0];
@@ -22,6 +29,12 @@ public final class StateColorList {
     /** Lazily cached {@link #hashCode()}; 0 means not computed yet (the String idiom, benign race). */
     private int hash;
 
+    /**
+     * Creates an immutable rule list defensively copying {@code specs} and {@code colors}.
+     *
+     * @throws NullPointerException if {@code specs}, {@code colors}, or any element of {@code specs} is null
+     * @throws IllegalArgumentException if {@code specs.size() != colors.length}
+     */
     public StateColorList(List<StateSpec> specs, int[] colors) {
         if (specs == null || colors == null) {
             throw new NullPointerException("specs and colors are required");

@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
  * Connects one drawable {@link BindingScope} to the three MeguvizAndroid authorities that already
@@ -44,10 +45,20 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
  * active, and the drawable scope must accept the stamp. Everything else is released, never
  * installed.</p>
  *
+ * <p><b>Fast paths &amp; reuse.</b> Reuse a single {@code MeguvizBinding} instance across updates
+ * rather than recreating one per frame: all {@link #begin} calls within the same attach/rebind/
+ * resource/theme epoch share one {@link BindingLease} and {@link WorkToken} (rotating only when an
+ * epoch advances), {@link #project()} reuses the immutable {@link BindingEnvironment}, and
+ * {@link #post} reuses an ABA-free two-slot pool of work wrappers. Use the 2-argument
+ * {@link #create(LifecycleScope, ResourceState)} when committing only on the owner thread, or the
+ * 5-argument {@link #create(LifecycleScope, ResourceState, BoundedMailbox, RegistrySource, long)}
+ * for background preparation posted through a {@link BoundedMailbox}.</p>
+ *
  * <p><b>Lifecycle.</b> The bridge cannot observe lifecycle transitions, so {@link #sync()} aligns the
  * drawable scope with the lifecycle on demand: it is called by {@link #begin} and the commit paths
  * and may be called by hosts after they change the lifecycle. An inactive lifecycle suspends the
- * scope (slots stay installed); closing the lifecycle closes the bridge and its scope.</p>
+ * scope (slots stay installed); closing the lifecycle closes the bridge and its scope. Never store
+ * a {@code MeguvizBinding} (or its slots) as a value in a {@code WeakHashMap<View, ...>}.</p>
  *
  * <p>All methods except {@link #post} must run on the lifecycle's owner thread.</p>
  */
@@ -122,6 +133,12 @@ public final class MeguvizBinding implements AutoCloseable {
     private static final Posting REJECTED_CAPACITY = new Posting(BoundedMailbox.Admission.REJECTED_CAPACITY, null);
     private static final Posting REJECTED_CLOSED = new Posting(BoundedMailbox.Admission.REJECTED_CLOSED, null);
     private static final Posting UNSUPPORTED = new Posting(BoundedMailbox.Admission.UNSUPPORTED, null);
+    @SuppressWarnings("rawtypes")
+    private static final AtomicReferenceFieldUpdater<MeguvizBinding, PostedWork> WORK_SLOT_0 =
+            AtomicReferenceFieldUpdater.newUpdater(MeguvizBinding.class, PostedWork.class, "workSlot0");
+    @SuppressWarnings("rawtypes")
+    private static final AtomicReferenceFieldUpdater<MeguvizBinding, PostedWork> WORK_SLOT_1 =
+            AtomicReferenceFieldUpdater.newUpdater(MeguvizBinding.class, PostedWork.class, "workSlot1");
 
     private final LifecycleScope lifecycle;
     private final ResourceState resources;
@@ -144,7 +161,12 @@ public final class MeguvizBinding implements AutoCloseable {
     private long projectedResourceRevision;
     private long projectedRegistryRevision;
     private BindingEnvironment projectedEnvironment;
-    private boolean closed;
+    private volatile boolean closed;
+    /** Two-slot ABA-free lock-free pool of PostedWork+ReleaseWork pairs; cleared on close(). */
+    @SuppressWarnings("unused")
+    private volatile PostedWork<?> workSlot0;
+    @SuppressWarnings("unused")
+    private volatile PostedWork<?> workSlot1;
 
     private MeguvizBinding(LifecycleScope lifecycle, ResourceState resources, BoundedMailbox mailbox,
             RegistrySource registry, long ownerEpoch) {
@@ -345,13 +367,15 @@ public final class MeguvizBinding implements AutoCloseable {
         Objects.requireNonNull(releaser, "releaser");
         if (mailbox == null) throw new IllegalStateException("created without a mailbox");
         claim(request);
-        PostedWork<R> work = new PostedWork<R>(this, request, result, installer, releaser, listener);
+        PostedWork<R> work = acquireWork(request, result, installer, releaser, listener);
         BoundedMailbox.Submission submission = mailbox.offerState(
-                request.slot, request.token, work, new ReleaseWork(work));
+                request.slot, request.token, work, work.releaseTask);
         if (!submission.accepted()) {
-            work.releaseIfNotRun();
+            work.releaseAndRecycle();
             return rejectedPosting(submission.admission());
         }
+        // Once accepted, work belongs exclusively to the mailbox and may already have been
+        // executed and recycled on the owner thread; never touch work again here.
         return new Posting(submission.admission(), submission.handle());
     }
 
@@ -359,6 +383,8 @@ public final class MeguvizBinding implements AutoCloseable {
         dispatcher.checkOwner();
         if (closed) return;
         closed = true;
+        WORK_SLOT_0.set(this, null);
+        WORK_SLOT_1.set(this, null);
         slots.clear();
         Throwable failure = null;
         BindingLease lease = sharedLease;
@@ -390,6 +416,31 @@ public final class MeguvizBinding implements AutoCloseable {
         }
         if (failure instanceof Error) throw (Error) failure;
         if (failure != null) throw (RuntimeException) failure;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <R> PostedWork<R> acquireWork(Request request, R result, BindingScope.Installer<R> installer,
+            SlotBinding.Releaser<R> releaser, Listener listener) {
+        PostedWork<R> work = (PostedWork<R>) WORK_SLOT_0.getAndSet(this, null);
+        if (work == null) {
+            work = (PostedWork<R>) WORK_SLOT_1.getAndSet(this, null);
+        }
+        if (work == null) {
+            work = new PostedWork<R>(this);
+        }
+        work.init(request, result, installer, releaser, listener);
+        return work;
+    }
+
+    private void recycleWork(PostedWork<?> work) {
+        if (closed) return;
+        if (WORK_SLOT_0.compareAndSet(this, null, work)) {
+            if (closed) WORK_SLOT_0.compareAndSet(this, work, null);
+            return;
+        }
+        if (WORK_SLOT_1.compareAndSet(this, null, work)) {
+            if (closed) WORK_SLOT_1.compareAndSet(this, work, null);
+        }
     }
 
     /**
@@ -433,22 +484,24 @@ public final class MeguvizBinding implements AutoCloseable {
         try {
             sync();
         } catch (RuntimeException failure) {
-            releaseAfterFailure(result, releaser, failure);
-            throw failure;
+            Throwable combined = releaseAfterFailure(result, releaser, failure);
+            if (combined instanceof Error) throw (Error) combined;
+            throw (RuntimeException) combined;
         } catch (Error failure) {
-            releaseAfterFailure(result, releaser, failure);
-            throw failure;
+            Throwable combined = releaseAfterFailure(result, releaser, failure);
+            throw (Error) combined;
         }
         return closed;
     }
 
-    private static <R> void releaseAfterFailure(R result, SlotBinding.Releaser<R> releaser, Throwable failure) {
+    private static <R> Throwable releaseAfterFailure(R result, SlotBinding.Releaser<R> releaser, Throwable failure) {
         try {
             releaser.release(result);
+            return failure;
         } catch (RuntimeException secondary) {
-            failure.addSuppressed(secondary);
+            return combineFailure(failure, secondary);
         } catch (Error secondary) {
-            failure.addSuppressed(secondary);
+            return combineFailure(failure, secondary);
         }
     }
 
@@ -491,9 +544,11 @@ public final class MeguvizBinding implements AutoCloseable {
         return new Posting(admission, null);
     }
 
-    private static Throwable combineFailure(Throwable first, Throwable next) {
+    static Throwable combineFailure(Throwable first, Throwable next) {
         if (first == null) return next;
-        if (next instanceof Error && !(first instanceof Error)) {
+        if (first == next) return first;
+        if ((next instanceof Error && !(first instanceof Error))
+                || (isFatal(next) && !isFatal(first))) {
             next.addSuppressed(first);
             return next;
         }
@@ -518,42 +573,70 @@ public final class MeguvizBinding implements AutoCloseable {
         private static final AtomicIntegerFieldUpdater<PostedWork> STATE =
                 AtomicIntegerFieldUpdater.newUpdater(PostedWork.class, "state");
         private final MeguvizBinding owner;
-        private final Request request;
-        private final R result;
-        private final BindingScope.Installer<R> installer;
-        private final SlotBinding.Releaser<R> releaser;
-        private final Listener listener;
+        final Runnable releaseTask = new ReleaseWork(this);
+        private Request request;
+        private R result;
+        private BindingScope.Installer<R> installer;
+        private SlotBinding.Releaser<R> releaser;
+        private Listener listener;
         @SuppressWarnings("unused")
         private volatile int state;
 
-        PostedWork(MeguvizBinding owner, Request request, R result, BindingScope.Installer<R> installer,
-                SlotBinding.Releaser<R> releaser, Listener listener) {
+        PostedWork(MeguvizBinding owner) {
             this.owner = owner;
+        }
+
+        void init(Request request, R result, BindingScope.Installer<R> installer,
+                SlotBinding.Releaser<R> releaser, Listener listener) {
             this.request = request;
             this.result = result;
             this.installer = installer;
             this.releaser = releaser;
             this.listener = listener;
+            this.state = 0;
+        }
+
+        private void clearPayload() {
+            request = null;
+            result = null;
+            installer = null;
+            releaser = null;
+            listener = null;
         }
 
         @Override public void run() {
             if (!STATE.compareAndSet(this, 0, 1)) return;
+            Request req = request;
+            R res = result;
+            BindingScope.Installer<R> inst = installer;
+            SlotBinding.Releaser<R> rel = releaser;
+            Listener list = listener;
+            clearPayload();
             UpdateResult outcome;
             try {
-                outcome = owner.installFromMailbox(request, result, installer, releaser);
+                outcome = owner.installFromMailbox(req, res, inst, rel);
             } catch (Throwable failure) {
-                if (isFatal(failure) || listener == null) throw rethrow(failure);
-                listener.onFailure(failure);
+                if (isFatal(failure) || list == null) throw rethrow(failure);
+                list.onFailure(failure);
                 return;
             }
             // Deliver onResult outside the installer try-block so a throwing listener never
             // triggers onFailure for an already committed result.
-            if (listener != null) listener.onResult(outcome);
+            if (list != null) list.onResult(outcome);
         }
 
-        void releaseIfNotRun() {
+        void releaseAndRecycle() {
             if (STATE.compareAndSet(this, 0, 1)) {
-                releaser.release(result);
+                R res = result;
+                SlotBinding.Releaser<R> rel = releaser;
+                clearPayload();
+                rel.release(res);
+                // Only recycle if releaser completed cleanly without throwing.
+                owner.recycleWork(this);
+            } else {
+                // run() already executed and cleared payload, and BoundedMailbox clears both
+                // action and release before calling releaseTask.
+                owner.recycleWork(this);
             }
         }
     }
@@ -563,6 +646,6 @@ public final class MeguvizBinding implements AutoCloseable {
 
         ReleaseWork(PostedWork<?> work) { this.work = work; }
 
-        @Override public void run() { work.releaseIfNotRun(); }
+        @Override public void run() { work.releaseAndRecycle(); }
     }
 }

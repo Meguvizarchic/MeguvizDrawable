@@ -1,6 +1,6 @@
 # 性能测量指南
 
-本文件记录 MeguvizDrawable 的性能测量协议与已完成的宿主 JVM 测量。原则：仅报告可复现测量，分配、准备成本、内存与帧耗时分开陈述，且每个优化候选在合入前必须先通过对应正确性合同。引用上游文档（Go `singleflight`、Android `Drawable` 官方参考）均来自直接阅读源码与官方文档。
+本文件记录 MeguvizDrawable 的性能测量协议与宿主 JVM 测量演进。原则：仅报告可复现测量，分配、准备成本、内存与帧耗时分开陈述，且每次改动前必须先通过对应正确性合同与 ABI 超集检查。不同硬件/JDK 的绝对纳秒数分开记录、不跨机器混比。
 
 ## 测量协议
 
@@ -8,90 +8,106 @@
 | --- | --- |
 | 分配计数 | 宿主 JVM 使用 `com.sun.management.ThreadMXBean.getThreadAllocatedBytes(tid)` 包裹测量循环，报告单次调用分配字节数 |
 | 运行视图 | 每次对比同时记录默认视图（开启逃逸分析 EA）与 `-XX:-DoEscapeAnalysis`（原始分配视图） |
-| 固定夹具 | 预建键、生产者与订阅者，循环内夹具零额外分配；每轮 1,000,000 次调用，4 轮热身 + 7 轮测量取中位数 |
-| 进程隔离 | 每个视图在独立 JVM 进程中运行 |
-| 正确性前提 | 同源码先通过 `./gradlew --offline --no-daemon check` 与 `-Pmeguviz.profile=android` 编译及 Lint |
+| 固定夹具 | 预建键、生产者与订阅者，循环内夹具零额外分配；核心探针每轮 `1,000,000` 次调用（4 轮热身 + 7 轮测量取中位数），绑定探针 `200,000` 次 |
+| 进程隔离 | 每个视图与探针在独立 JVM 进程中运行 |
+| 正确性前提 | 同源码先通过 `bash gradlew -Pmeguviz.profile=bridges --no-daemon check :core:contractStress` 与 `tools/check_abi_superset.py` |
 
-## 首轮测量：`FlightCache.request` 惰性分配（2026-11-04）
+## 复现命令（Linux / macOS / Windows）
 
-改动：`request` 命中与拒绝路径不再提前分配订阅者记录与 `unqueue` 列表；加入在途飞行时仍创建订阅者记录（需登记在飞行上），但不再预建 `unqueue`；仅在启动新飞行或为腾位淘汰已放弃飞行时按需创建 `unqueue`。`dropOneAbandoned` 改为返回被丢弃飞行，保留“丢弃飞行”与“`task` 尚未赋值”的语义区分，同时把执行器失败回滚扩展到非 `RejectedExecutionException` 的 `RuntimeException` / `Error`。
+```bash
+# 1. 全模块编译、单测、Lint 与扩展压力语料（JDK 17）：
+bash gradlew -Pmeguviz.profile=bridges --no-daemon check :core:contractStress
 
-结果（每调用分配字节数，7 轮中位数；对比基线 `2690458` 还原构建与候选构建，探针 `benchmark/FlightCacheAllocationProbe.java`）：
-
-| 路径 | 改前（默认 EA） | 改后（默认 EA） | 改前（`-XX:-DoEscapeAnalysis`） | 改后（`-XX:-DoEscapeAnalysis`） |
-| --- | --- | --- | --- | --- |
-| 命中 | `32.000` | `32.000` | `104.000` | `32.000` |
-| 加入 | `104.000` | `56.000` | `104.000` | `56.000` |
-| 拒绝 | `104.000` | `32.000` | `136.000` | `64.000` |
-| `peek`（参照，未改） | `0.000` | `0.000` | `0.000` | `0.000` |
-
-解读：
-- 默认 EA 下命中路径前后均为 `32.000 B`（HotSpot C2 已标量替换未逃逸的 `Sub` 与 `ArrayList`，仅剩逃逸出的 `Ticket`）；收益体现在原始分配视图（`104.000 → 32.000 B`）及冷启动/解释执行路径。
-- 加入路径因 `Sub` 必须登记到飞行上，两种视图均从 `104.000` 降至 `56.000 B`（消除了多余 `ArrayList` 及其底层数组）。
-- 拒绝路径默认视图 `104.000 → 32.000 B`、原始分配视图 `136.000 → 64.000 B`。
-- `FlightCacheContractTest`（含 `rejectionPathLeavesNothingToCancel` 与 `droppedFlightWithoutAssignedTaskStillMakesRoom`）与 `AsyncPreparationContractTest` 锁定上述可观测行为。
-
-## 复现命令
-
-```text
-gradlew --offline --no-daemon check
-gradlew --offline --no-daemon -Pmeguviz.profile=android check :android:assembleDebugAndroidTest
-# 手动扩展压力语料（不纳入默认 check）：
-gradlew --offline --no-daemon :core:contractStress
-
-# 宿主 JVM 分配探针（输出写入本地忽略目录 docs/engineering/evidence/runs/）：
-powershell -ExecutionPolicy Bypass -File benchmark/run-flightcache-probe.ps1 -Forks 3 -View default
-powershell -ExecutionPolicy Bypass -File benchmark/run-flightcache-probe.ps1 -Forks 3 -View raw
+# 2. 跨平台宿主 JVM 探针（Linux / macOS，CI 默认运行 --compile-only）：
+bash benchmark/run-probes.sh --compile-only
+bash benchmark/run-probes.sh --probe flightcache-alloc --view default
+bash benchmark/run-probes.sh --probe flightcache-alloc --view raw
+bash benchmark/run-probes.sh --probe flightcache-hit
+bash benchmark/run-probes.sh --probe flightcache-retention
+bash benchmark/run-probes.sh --probe state-matcher
+bash benchmark/run-probes.sh --probe model
+bash benchmark/run-probes.sh --probe binding --view raw --runtime-jar <path-to-meguviz-android-runtime.jar>
 ```
 
-## `RecipeDrawable`、`DrawableState` 与惰性状态表结构优化（2026-11-04 至 2026-11-05）
+Windows PowerShell 亦保留等价脚本：`benchmark/run-flightcache-probe.ps1`、`benchmark/run-binding-probe.ps1`、`benchmark/run-pilot.ps1`。
 
-以下改动均在保持既有公开语义不变的前提下减少中间对象分配：
-1. `RecipeDrawable.onBoundsChange` 复用实例字段 `resolved` scratch 数组，每次 `ROUND_RECT` 尺寸变化省去一个 `float[8]`（instance 限于 owner 线程且 `CornerRadii.normalize` 自行复制输入）。
-2. `setTintList` / `setTintMode` 增加引用同一性守卫，重复设置同一实例不再触发多余 `updateTint()` 与 `invalidateSelf()`。
-3. `core/model` 下 8 个不可变模型、`BindingEnvironment` 与 `DrawableState` 在 `equals` 开头增加 `this == other` 短路；`DrawableState.stateSet` 由 `IntArray(7)` + `copyOf` 两次分配改为先计数再一次精确分配 `IntArray(count)`。
-4. `RecipeDrawable` 增加 owner 线程惰性 `PreparedMatcher` 字段（详见 [STATE_MATCHER_PREPARED.md](STATE_MATCHER_PREPARED.md)），首次 `STATEFUL_SOLID` 外观更新时向 `StateMatcherCache.shared()` 查询/构建一次，避免为永不改状态的实例支付建表成本，也不在状态查询热路径引入共享 `HashMap`。
+---
 
-## `MeguvizBinding` 投影缓存（2026-11-07）
+## Round 1 & Round 2 架构升级与静默基准汇总（2026-12-29）
 
-仅针对 `meguviz-android` 桥模块：构造时捕获一次不可变的 `EpochDomain[2]`（`resources` / `theme`），按 `EpochDomain.matches` 增量刷新 `Stamp`，在 `(resourceRevision, registryRevision)` 未变时直接复用同一不可变 `BindingEnvironment` 实例。
+静默测量环境：OpenJDK `17.0.21.1`（OpenJDK 64-Bit Server VM，Linux `amd64`，4 cores），独立进程顺序采集（`bash benchmark/run-probes.sh`）。
 
-结果（`benchmark/BindingPostAllocationProbe.java`，结合 `meguviz-android-runtime:1.2.0` jar，宿主 JVM，3 fork 中位数）：
+### 1. `FlightCache`：无锁热读 + Dekker 延迟 LRU + 单对象 `Ticket`（`FlightCacheAllocationProbe` & `FlightCacheHitLatencyProbe`）
 
-| 路径 | 改前（默认 EA） | 改后（默认 EA） | 改前（`-XX:-DoEscapeAnalysis`） | 改后（`-XX:-DoEscapeAnalysis`） |
+核心架构演进：
+- **无锁零分配热读**：以 `ConcurrentHashMap` + 无锁 `pendingHead` 延迟触摸栈 + 8-stripe `AtomicLongArray` 命中计数 + `CacheEntry.readyTicket` / 共享静态拒绝 `Ticket` 取代读路径持锁与临时对象构造。
+- **单对象 `Ticket` 合并 `Sub`**：将内部订阅节点合并入 `Ticket<V>` 本体（`byte statusCode` + 3 `boolean` 紧贴 12 B 对象头，互斥生命周期复用 `Object prevOrValue`），在 64-bit CompressedOops 下每张在途票精准 **`40 B`**（相对 Round 1 的 `64 B` 降 **`-37.5%`**，相对 2026-11-04 基线 `56 B` 再降 **`-28.6%`**），且保持 `O(1)` 侵入式双向链表取消；同时私有 `Flight<K, V>` 直接实现 `Cancellation, Runnable` 省去 `STARTED` 匿名 `Runnable` 闭包。
+- **低内存裁剪**：新增 `clear()` 与 `trimToWeight(long)` 原地按 LRU 裁剪缓存，保留在途飞行且不关闭缓存。
+
+分配结果（每调用分配字节数，7 轮中位数）：
+
+| 路径 | 历史基线 `2690458` (raw) | 2026-11-04 (default / raw) | Round 1 (default / raw) | **Round 2 当前 `main` (default / raw)** |
 | --- | --- | --- | --- | --- |
-| `project()` | `32` | `0` | `104` | `0` |
-| `begin()` | `352` | `328` | `456` | `328` |
-| `begin+post+drain+frame()` | `621.2` | `594.8` | `944` | `712` |
+| 命中 (`hit`) | `104.000` | `32.000 / 32.000` | `0.000 / 0.000` | **`0.000 / 0.000`** |
+| 加入 (`join`) | `104.000` | `56.000 / 56.000` | `64.000 / 64.000` | **`40.000 / 40.000`** |
+| 拒绝 (`reject`) | `136.000` | `32.000 / 64.000` | `0.000 / 0.000` | **`0.000 / 0.000`** |
+| `peek` 参照 | `0.000` | `0.000 / 0.000` | `0.000 / 0.000` | **`0.000 / 0.000`** |
 
-`MeguvizBindingTest` 16/16 通过。（注：2026-11-07 实验时 `meguviz-android-runtime:1.2.0` 尚在本地缓存调试，现已正式发布至 Maven Central。）
+同主机（OpenJDK `17.0.21.1` Linux `amd64`）单线程 `FlightCacheHitLatencyProbe`（7 轮中位数）：`peek_hit_ns = 41.45 ns/op`，`request_hit_ns = 41.07 ns/op`（`stats_hits_per_measured_op = 1.0`）。`FlightRetentionProbe` 实测 `weak_total = 14, remaining_while_ticket_retained = 0, remaining_after_ticket_dropped = 0, violations = 0`。
 
-## 平台渲染与模糊边界红线（调研固化，2026-11-07）
+### 2. `StateMatcher.PreparedMatcher`：三层 `O(state.length)` 编码 + 64-bit Bitmask（`StateMatcherProbe`）
 
-- `RecipeDrawable` 的 `ConstantState`/`mutate`、Paint/Path 复用与惰性 `PreparedMatcher` 符合平台 copy-on-write 原则。
-- 当前无跨进程位图路径；后续若新增跨进程传输，应走 `SharedMemory` / `HardwareBuffer` 句柄避免 CPU 读回。
-- 非 uniform 圆角依赖 `drawPath` 光栅化；`RenderEffect`（API 31+）/ `RuntimeShader`（API 33+）与复杂模糊效果优先接入或转交 Lumen，基础库保持纯 Java 且不引入 `BlurMaskFilter`、RenderScript 或 AndroidX。
+- 升级为 3 层分发：① `short[]` 查表（`K <= 2` 寄存器展开 / 1-probe 乘法完美哈希 / 线性探测），② `K <= 64` 64-bit bitmask 快速求值器（按需倍增避免超大规则集预分配），③ `K > 64` 直接匹配。
+- OpenJDK `17.0.21.1` Linux `amd64` 静默实测（每轮 100 万次，完整 7 夹具明细见 [STATE_MATCHER_PREPARED.md](STATE_MATCHER_PREPARED.md)）：
+  - `pilot8`（`K=8, R=13`）：`92.16 ms → 15.06 ms`（**`6.12×`**，回本 `117` 次）
+  - `custom6`（`K=6, R=9`）：`49.22 ms → 10.14 ms`（**`4.86×`**，回本 `26` 次）
+  - `wide20`（`K=20, R=9`，64-bit bitmask）：`46.47 ms → 12.51 ms`（**`3.71×`**）
+  - `budgetFallback`（`K=16, R=65`，64-bit bitmask）：`634.86 ms → 3.49 ms`（**`181.9×`**）
 
-## 联合改进第一轮：模型哈希缓存、构造分配与命中路径锁优化（2026-11-08）
+### 3. `MeguvizBinding` + `BindingScope`：`EpochSnapshot` + 同纪元共享 `BindingLease` + 双槽无锁池（`BindingPostAllocationProbe`）
 
-1. **模型 `hashCode` 缓存与私有默认 metrics**：`DrawingRecipe`、`FillSpec`、`ShapeSpec`、`StateSpec`、`StateColorList` 惰性缓存 `hashCode()`（`String` 同款良性竞争），`equals` 先比已缓存非零哈希；`FillSpec`、`ShapeSpec` 与 `Length` 改用枚举 `ordinal()` 使哈希值跨进程一致；`DrawingRecipe.of` 使用私有默认 `LayoutMetrics` 常量（公开 `LayoutMetrics.unspecified()` 仍每次返回新实例以维持既有身份契约）。
-   - 宿主 JVM（OpenJDK `21.0.12.1`，`benchmark/ModelProbe.java`，对比基线 `b087b3f`，5 进程交错，原始数据见 `docs/engineering/evidence/runs/2026-11-08-model-probe/model-probe.csv`）：
-     - 重复 `hashCode()`：`26.8–35.2 ns`（中位 `29.3`，p95 `40.9`）降至 `0.049 ns`（循环内字段读）；
-     - `HashMap.get`（相等但非同一键）：`96.7–117.1 ns`（中位 `106.3`，p95 `145.0`）降至 `59.5–102.6 ns`（中位 `85.5`，p95 `133.4`，剩余耗时在深度 `equals`）；
-     - `FillSpec.solid(c)` 分配：`80 B → 56 B`；`DrawingRecipe.of(s, f)`：`32 B`（手写四参构造器配合 `LayoutMetrics.unspecified()` 为 `96 B`）。
-2. **`FlightCache` 锁内计数改为普通 `long[]`**：将仅在 `synchronized (lock)` 内更新的 10 个计数器从 `AtomicLong` 改为锁保护 `long[]`，仅锁外更新的 `delivered`、`stale` 与 `listenerFailures` 保持为独立 `AtomicLong`。
-   - 宿主 JVM（`benchmark/FlightCacheHitLatencyProbe.java`，对比基线 `c006a11`，5 进程交错，原始数据见 `docs/engineering/evidence/runs/2026-11-08-flightcache-hit/fc-hit-probe.csv`）：
-     - 单线程 `peek` 命中：`6.64 ns`（`5.20–9.48`，p95 `13.68`）降至 `5.29 ns`（`4.96–6.20`，p95 `8.43`）；
-     - 单线程 `request` 命中：`10.06 ns`（`7.89–20.08`，p95 `20.20`）降至 `9.65 ns`（`7.65–10.83`，p95 `12.11`）；
-     - 高竞争模式下 `peek`（`247 → 206 ns`）与 `request`（`180 → 141 ns`）因同时发生大量淘汰未命中、离散度大，仅作方向参考。
+核心优化：
+- **`core` 侧 `RequestStamp.EpochSnapshot`**：同纪元内共享不可变快照，`RequestStamp` 由 `64 B → 32 B`，`BindingScope.commit()` 正常路径降为单次引用比较；
+- **`meguviz-android` 侧同纪元共享 `BindingLease`**：同一 attach/rebind/resource/theme 纪元复用单张 `BindingLease` 与 `WorkToken`；
+- **`meguviz-android` 侧双槽无锁 `PostedWork` + `ReleaseWork` 池**：`AtomicReferenceFieldUpdater` 无 ABA 复用，预绑固定 `releaseTask`，`volatile boolean closed` 终态防残留；`commit()` 直接核对双门禁省去闭包/数组分配。
 
-## 模块独立性
+结果（OpenJDK `17.0.21.1` Linux `amd64`，`200,000` 次/场景，配合同轮 `MeguvizAndroid` 运行时）：
 
-- 仅使用 `:core`（默认 `host` profile）时零 Android 与兄弟库依赖；
-- 仅使用 `:android`（`-Pmeguviz.profile=android`）时零 Kotlin 与 Compose 依赖；
-- 四个可选桥接模块（`-Pmeguviz.profile=bridges`）仅单向依赖基础库与各自对应上游，详细边界见 [BRIDGES.md](BRIDGES.md)。
+| 路径 | 2026-11-07 改前 (default / raw) | 2026-11-07 投影缓存 (default / raw) | **Round 2 当前 `main` (default / raw)** | Round 2 耗时 (default / raw) |
+| --- | --- | --- | --- | --- |
+| `project()` | `32 / 104 B` | `0 / 0 B` | **`0.000 / 0.000 B`** | `75.3 / 36.7 ns` |
+| `begin()` | `352 / 456 B` | `328 / 328 B` | **`64.000 / 64.000 B`** | `219.6 / 133.3 ns` |
+| `begin+post+drain+frame()` | `621.2 / 944 B` | `594.8 / 712 B` | **`185.267 / 208.001 B`** | `890.9 / 608.9 ns` |
+
+*(跨 3 仓联合 `JointPipelineProbe` 含 `stage4-drawable-bridge` 静默实测：`12,145 checks passed`，`joint_steady` 8 槽 × 4,000 轮中位 `2,835 ns`（`2.84 µs/frame`）、p95 `5,170 ns`、p99 `9,742 ns`、`136 B/frame`，纯宿主模拟。)*
+
+### 4. 模型构造、哈希与 `RecipeDrawable` / 桥接零分配快路径
+
+- **不可变模型（`ModelProbe`，OpenJDK `17.0.21.1` Linux `amd64` 7 轮中位数）**：
+  - `DrawingRecipe.of(shape, fill)`：`32.0 B`（四参构造器配合 `LayoutMetrics.unspecified()` 为 `96.0 B`）；`[main]` 新增 3 参 `DrawingRecipe.of(shape, fill, stroke)` 省去 `of().withStroke()` 的中间对象；`FillSpec.solid(c)` 为 `56.0 B`；
+  - 惰性确定性 `hashCode()`：`0.126 ns`；等值非同一键 `HashMap.get`：`134.99 ns`；`ShapeSpec.uniformRadius()` / `radiusAt(int)` 与 `CornerRadii.normalizeInto(...)` 零拷贝。
+- **`RecipeDrawable` 结构减负**：
+  - 无描边时 `strokePaint = null`（惰性，零多余 `Paint`）；
+  - uniform 圆角（`ShapeSpec.roundRect(Length)` 或 8 相等分量）直接由 `normalizeUniformRadius` 标量归一化并走 `Canvas.drawRoundRect`，**零 `float[8]`、零 `Path`**；仅非对称圆角才惰性分配 `float[8]` 与 `roundedPath` 并原地调用 `CornerRadii.normalizeInto`；
+  - 线性渐变按 4 坐标缓存 `LinearGradient` 实例，边界平移/尺寸未改梯度端点时不重建着色器；
+  - `setTintList`/`setTintMode` 同引用短路 + 2-slot `PorterDuffColorFilter` 缓存；
+  - 首次 `STATEFUL_SOLID` 状态变更才惰性向 `StateMatcherCache.shared()` 获取 `PreparedMatcher`；`draw()` 热路径零分配。
+- **`MeguvizUI` 桥与 `Compose` 桥**：`RecipeBackground`/`RecipeForeground` 复用单例 `SlotBinding.Factory` 且用 `(densityDpi, floatToRawIntBits(density))` 精确判等；`DrawableState.stateSet` 先计数后单次精确分配 `IntArray(count)`。
+
+---
+
+## 历史测量归档参考（2026-11-08 Apple M4 macOS JDK `21.0.12.1`）
+
+早先存档于 `docs/engineering/evidence/runs/` 的原始 CSV（macOS aarch64 Apple M4 / OpenJDK `21.0.12.1`，与上述 Linux amd64 JDK 17 环境不同，仅供纵向对照当时基线提交 `b087b3f` / `c006a11`）：
+- `2026-11-08-model-probe/model-probe.csv`：重复 `hashCode()` `29.3 ns → 0.049 ns`，`HashMap.get` `106.3 ns → 85.5 ns`，`FillSpec.solid` `80 B → 56 B`，`DrawingRecipe.of` `32 B` vs `96 B`。
+- `2026-11-08-flightcache-hit/fc-hit-probe.csv`：锁内 10 项计数器去原子后单线程 `peek` `6.64 → 5.29 ns`、`request` `10.06 → 9.65 ns`。
+
+## 平台渲染与模块独立性红线
+
+- `RecipeDrawable` 的 `ConstantState`/`mutate`、Paint/Path 惰性复用与 `PreparedMatcher` 符合平台 copy-on-write 原则；非 uniform 圆角依赖 `drawPath` 光栅化；复杂模糊/液态折射与 `RenderEffect`/`RuntimeShader` 交由 Lumen，基础库保持纯 Java 8 且不引入 `BlurMaskFilter`、RenderScript、AndroidX 或 `kotlin-stdlib`。
+- `:core`（默认 `host` profile）零 Android 与兄弟库依赖；`:android`（`-Pmeguviz.profile=android`）零 Kotlin 与 Compose 依赖；四座可选桥接（`-Pmeguviz.profile=bridges`）仅单向依赖基础库与各自上游，见 [BRIDGES.md](BRIDGES.md)。
 
 ## 适用范围与验证说明
 
-- 本文记录的所有微基准、分配字节数与延迟中位数均采集于桌面宿主 HotSpot JVM，用于对比代码局部改动在纯 JVM 路径上的差异。
-- 上述数据不代表 Android ART 对象布局、GC 停顿、设备帧耗时（FPS）、热节流或真实业务页面收益；Android 与硬件 Canvas 表现须以对应设备 instrumentation 测试及业务页面基准为准。
+- 本文记录的所有微基准、分配字节数与延迟中位数均采集于桌面宿主 HotSpot JVM，用于对比纯 JVM 路径的局部开销。
+- 上述数据不代表 Android ART 对象布局、GC 停顿、设备帧耗时（FPS）、热节流或真实业务页面收益；Android 与硬件 Canvas 表现须以设备 instrumentation 测试及业务页面基准为准。

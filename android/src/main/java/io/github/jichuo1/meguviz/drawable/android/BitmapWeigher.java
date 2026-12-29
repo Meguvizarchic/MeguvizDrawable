@@ -13,14 +13,20 @@ import android.graphics.Bitmap;
 import io.github.jichuo1.meguviz.drawable.cache.FlightCache;
 
 /**
- * Weighs a Bitmap by its allocation size in bytes, for a byte-capped {@link FlightCache}. A recycled
- * bitmap weighs 0 here only if the platform reports so; the cache never recycles anything itself.
+ * Weighs a {@link Bitmap} by its allocation size in bytes ({@link Bitmap#getAllocationByteCount()}),
+ * for a byte-capped {@link FlightCache}.
+ *
+ * <p>Returns {@code 0L} for an already recycled bitmap rather than throwing; {@link FlightCache}
+ * itself never calls {@link Bitmap#recycle()} on eviction because an evicted bitmap may still be
+ * referenced on screen. Prefer the stateless singleton {@link #INSTANCE}.</p>
  */
 public final class BitmapWeigher implements FlightCache.Weigher<Bitmap> {
+    /** Shared stateless singleton weigher. */
     public static final BitmapWeigher INSTANCE = new BitmapWeigher();
 
     private BitmapWeigher() {}
 
+    /** Returns {@code bitmap.getAllocationByteCount()}, or {@code 0L} if already recycled. */
     @Override public long weigh(Bitmap bitmap) {
         if (bitmap == null) throw new NullPointerException("bitmap");
         if (bitmap.isRecycled()) return 0L;

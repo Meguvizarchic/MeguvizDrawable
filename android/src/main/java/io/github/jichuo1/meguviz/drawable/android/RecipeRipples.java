@@ -25,12 +25,14 @@ import io.github.jichuo1.meguviz.drawable.model.ShapeSpec;
  *
  * <p>{@link RecipeDrawable#getOutline(Outline)} deliberately stays empty and transparent to preserve
  * its 1.0.0 contract. Callers that want ripple feedback plus {@code clipToOutline}/elevation outline
- * geometry for built-in convex shapes (rectangles, ellipses, uniform rounded rectangles) can use
+ * geometry for built-in convex shapes (rectangles, ellipses, uniform rounded rectangles) should use
  * these helpers instead of hand-writing anonymous {@link RippleDrawable} subclasses.</p>
  *
  * <p>Asymmetric rounded rectangles cannot be represented by API 21 {@link Outline#setRoundRect}, so
  * their outline stays empty with {@code 0f} alpha while the ripple mask still clips to the exact
- * asymmetric shape.</p>
+ * asymmetric shape. Like {@link RecipeDrawable}, each returned {@link RippleDrawable} is confined
+ * to one View on the main thread, fixes its display density at creation (rebuild on foldable/DPI
+ * changes), and must never be stored as a value in a {@code WeakHashMap<View, ...>}.</p>
  */
 public final class RecipeRipples {
     static final int OUTLINE_EMPTY = 0;
@@ -45,6 +47,10 @@ public final class RecipeRipples {
     /**
      * Wraps {@code content} in a {@link RippleDrawable} with a matching opaque mask and a convex
      * shape outline resolved at {@code content}'s fixed density.
+     *
+     * @param content exclusive content drawable (must not be shared with another View)
+     * @param rippleColor ripple tint state list
+     * @throws NullPointerException if {@code content} or {@code rippleColor} is null
      */
     public static RippleDrawable create(RecipeDrawable content, ColorStateList rippleColor) {
         if (content == null) throw new NullPointerException("content");
@@ -64,6 +70,12 @@ public final class RecipeRipples {
     /**
      * Builds a content {@link RecipeDrawable} and matching opaque mask at {@code density}, wrapped
      * in an outline-aware {@link RippleDrawable}.
+     *
+     * @param recipe immutable drawing recipe (zero optical insets required)
+     * @param density finite, positive display density ({@code DisplayMetrics.density})
+     * @param rippleColor ripple tint state list
+     * @throws NullPointerException if {@code recipe} or {@code rippleColor} is null
+     * @throws IllegalArgumentException if {@code density} is non-finite/non-positive or optical insets are non-zero
      */
     public static RippleDrawable create(DrawingRecipe recipe, float density, ColorStateList rippleColor) {
         if (recipe == null) throw new NullPointerException("recipe");
@@ -83,7 +95,11 @@ public final class RecipeRipples {
 
     /**
      * Builds an outline-aware {@link RippleDrawable} for {@code view}, reading the View's resource
-     * density once (matching {@link RecipeDrawable#forView(View, DrawingRecipe)}).
+     * density once (matching {@link RecipeDrawable#forView(View, DrawingRecipe)}). Rebuild if the
+     * View's resource density changes. Call on the View's owner (main) thread.
+     *
+     * @throws NullPointerException if {@code view}, {@code recipe}, or {@code rippleColor} is null
+     * @throws IllegalArgumentException if {@code recipe} has non-zero optical insets
      */
     public static RippleDrawable forView(View view, DrawingRecipe recipe, ColorStateList rippleColor) {
         if (view == null) throw new NullPointerException("view");
@@ -101,7 +117,12 @@ public final class RecipeRipples {
 
     /**
      * Builds a mask-only {@link RippleDrawable} (no content layer) clipped to {@code shape} at
-     * {@code density}, with a matching convex outline whose alpha is {@code 0f}.
+     * {@code density}, with a matching convex outline whose alpha is {@code 0f}. Ideal for View
+     * foreground ripples or containers that already draw their own background and want outline
+     * clipping without casting an opaque elevation shadow.
+     *
+     * @throws NullPointerException if {@code shape} or {@code rippleColor} is null
+     * @throws IllegalArgumentException if {@code density} is non-finite or non-positive
      */
     public static RippleDrawable maskOnly(ShapeSpec shape, float density, ColorStateList rippleColor) {
         if (shape == null) throw new NullPointerException("shape");
@@ -118,7 +139,12 @@ public final class RecipeRipples {
         return maskOnly(shape, density, ColorStateList.valueOf(rippleColor));
     }
 
-    /** Builds a mask-only {@link RippleDrawable} for {@code view}'s current resource density. */
+    /**
+     * Builds a mask-only {@link RippleDrawable} for {@code view}'s current resource density (read
+     * once; rebuild on density change). Call on the View's owner (main) thread.
+     *
+     * @throws NullPointerException if {@code view}, {@code shape}, or {@code rippleColor} is null
+     */
     public static RippleDrawable maskOnlyForView(View view, ShapeSpec shape, ColorStateList rippleColor) {
         if (view == null) throw new NullPointerException("view");
         if (shape == null) throw new NullPointerException("shape");
@@ -149,7 +175,8 @@ public final class RecipeRipples {
      * bounds size, or {@link #OUTLINE_EMPTY} for empty bounds or asymmetric rounded rectangles.
      */
     static int resolveOutlineKind(ShapeSpec shape, float density, float width, float height) {
-        if (shape == null || Float.isNaN(width) || Float.isNaN(height)
+        if (shape == null || Float.isNaN(density) || Float.isInfinite(density) || density <= 0f
+                || Float.isNaN(width) || Float.isNaN(height)
                 || Float.isInfinite(width) || Float.isInfinite(height)
                 || width <= 0f || height <= 0f) {
             return OUTLINE_EMPTY;
@@ -171,10 +198,11 @@ public final class RecipeRipples {
 
     /**
      * Resolves a uniform clamped corner radius for {@link ShapeSpec.Kind#ROUND_RECT}, or returns
-     * {@code -1f} if the corners are asymmetric or bounds are non-positive.
+     * {@code -1f} if the corners are asymmetric or bounds/density are invalid.
      */
     static float resolveOutlineRadius(ShapeSpec shape, float density, float width, float height) {
         if (shape == null || shape.kind() != ShapeSpec.Kind.ROUND_RECT
+                || Float.isNaN(density) || Float.isInfinite(density) || density <= 0f
                 || Float.isNaN(width) || Float.isNaN(height)
                 || Float.isInfinite(width) || Float.isInfinite(height)
                 || width <= 0f || height <= 0f) {
@@ -254,22 +282,34 @@ public final class RecipeRipples {
             }
             float width = (float) ((double) bounds.right - bounds.left);
             float height = (float) ((double) bounds.bottom - bounds.top);
-            int kind = resolveOutlineKind(shape, density, width, height);
-            if (kind == OUTLINE_EMPTY) {
+            if (Float.isNaN(width) || Float.isNaN(height)
+                    || Float.isInfinite(width) || Float.isInfinite(height)
+                    || width <= 0f || height <= 0f) {
                 outline.setEmpty();
                 outline.setAlpha(0f);
                 return;
             }
-            switch (kind) {
-                case OUTLINE_RECT:
+            switch (shape.kind()) {
+                case RECTANGLE:
                     outline.setRect(bounds);
                     break;
-                case OUTLINE_OVAL:
+                case ELLIPSE:
                     outline.setOval(bounds);
                     break;
-                case OUTLINE_ROUND_RECT:
-                    outline.setRoundRect(bounds, resolveOutlineRadius(shape, density, width, height));
+                case ROUND_RECT: {
+                    float radius = resolveOutlineRadius(shape, density, width, height);
+                    if (radius < 0f) {
+                        outline.setEmpty();
+                        outline.setAlpha(0f);
+                        return;
+                    }
+                    if (radius > 0f) {
+                        outline.setRoundRect(bounds, radius);
+                    } else {
+                        outline.setRect(bounds);
+                    }
                     break;
+                }
                 default:
                     outline.setEmpty();
                     outline.setAlpha(0f);

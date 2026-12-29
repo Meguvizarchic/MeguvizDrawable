@@ -7,9 +7,10 @@ before collecting samples.
 
 The baseline source is the production `RecipeDrawable` from commit `cb4e6ed`,
 copied to a test-only package with the class renamed; `run-pilot.ps1` refuses to
-run if it differs beyond those two changes. The candidate is the staged
-`0.1.0-dev.3` artifact. The release app uses R8 and the standard local debug
-signing configuration solely for device experiments.
+run if it differs beyond those two changes. The candidate is the staged artifact
+(defaults to `1.2.0` in `app/build.gradle.kts`, overridable via
+`-Pdrawable.candidateVersion=<version>`). The release app uses R8 and the
+standard local debug signing configuration solely for device experiments.
 
 On JDK 17 with the Android SDK installed, stage the final candidate, then:
 

@@ -26,7 +26,10 @@ package io.github.jichuo1.meguviz.drawable.binding;
  *
  * <p>A binding that lost its claim keeps the slot adapter, so that
  * {@link #takeOver} stays possible; close it (or the owning scope) to drop the
- * reference to the host. The spec passed to {@link #ensure} must be immutable.</p>
+ * reference to the host. Operations are non-reentrant on the owner thread. Never
+ * store a {@code SlotBinding} whose slot references a {@code View} as a value in
+ * a {@code WeakHashMap<View, ...>}; let a {@link BindingScope} own and close it
+ * instead. The spec passed to {@link #ensure} must be immutable.</p>
  */
 public final class SlotBinding<T> implements AutoCloseable {
     /** Adapter for a single host property. Null represents an empty slot. */

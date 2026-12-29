@@ -8,11 +8,24 @@
 
 package io.github.jichuo1.meguviz.drawable.model;
 
-/** A centered stroke. Transparent colors still retain their stroke width. */
+/**
+ * Immutable centered stroke specification.
+ *
+ * <p>The stroke is centered along the shape perimeter (insetting the shape bounds by half the
+ * stroke width). Transparent colors still retain their stroke width and inset; in
+ * {@code RecipeDrawable}, a resolved stroke width greater than or equal to the bounds width or
+ * height is rejected in {@code onBoundsChange}.</p>
+ */
 public final class StrokeSpec {
     private final Length width;
     private final int color;
 
+    /**
+     * @param width non-negative stroke width
+     * @param color ARGB stroke color
+     * @throws NullPointerException if {@code width} is null
+     * @throws IllegalArgumentException if {@code width.value() < 0}
+     */
     public StrokeSpec(Length width, int color) {
         if (width == null) throw new NullPointerException("width");
         if (width.value() < 0) throw new IllegalArgumentException("negative stroke width");

@@ -37,7 +37,28 @@ import io.github.jichuo1.meguviz.drawable.model.StrokeSpec;
 
 import java.util.Arrays;
 
-/** A static, software-capable Drawable for built-in shapes. Instances must not be shared by owners. */
+/**
+ * A static, software-capable {@link Drawable} for built-in {@link DrawingRecipe} shapes.
+ *
+ * <p><b>Ownership &amp; threading:</b> {@link DrawingRecipe} values are immutable and safe to share
+ * across threads and Views, but each {@code RecipeDrawable} owns mutable {@link Paint}/{@link Path}
+ * state and must be used exclusively by one host View on its owner (main) thread. Never store a
+ * {@code RecipeDrawable} as a value in a {@code WeakHashMap<View, ...>} keyed by its host View:
+ * the platform attaches the View as {@link Drawable.Callback}, creating a strong reference cycle
+ * that prevents garbage collection.</p>
+ *
+ * <p><b>Fast paths:</b> uniform rounded rectangles ({@link ShapeSpec#roundRect(Length)} or eight
+ * equal components) draw directly with {@link Canvas#drawRoundRect} without allocating a
+ * {@code float[8]} or {@link Path}; recipes without a stroke skip creating a stroke {@link Paint};
+ * stateful fills lazily acquire a shared compiled matcher from {@link StateMatcherCache#shared()}
+ * on the first state change; {@link #draw(Canvas)} itself allocates nothing.</p>
+ *
+ * <p><b>Limits &amp; outline:</b> non-zero optical insets in {@link LayoutMetrics} are rejected at
+ * construction, and strokes wider than or equal to the bounds throw in {@link #onBoundsChange}.
+ * {@link #getOutline(Outline)} intentionally stays empty with {@code 0f} alpha to preserve the
+ * 1.0.0 contract; use {@link RecipeRipples} when you need ripple feedback with convex
+ * {@code clipToOutline}/elevation outlines.</p>
+ */
 public final class RecipeDrawable extends Drawable {
     private final DrawingRecipe recipe;
     private final float density;
@@ -78,7 +99,16 @@ public final class RecipeDrawable extends Drawable {
     private StateMatcher.PreparedMatcher stateMatcher;
     private boolean stateMatcherResolved;
 
-    /** Density is fixed for the lifetime of this instance. Construct a new instance on density change. */
+    /**
+     * Creates a drawable for {@code recipe} at a fixed display {@code density}. Construct a new
+     * instance if the host View's density changes (e.g. foldable/display switch), or use
+     * {@link #forView(View, DrawingRecipe)} to read the View's current resource density.
+     *
+     * @param recipe immutable recipe to render; must have zero optical insets
+     * @param density finite, positive display density ({@code DisplayMetrics.density})
+     * @throws NullPointerException if {@code recipe} is null
+     * @throws IllegalArgumentException if {@code density} is non-finite/non-positive or optical insets are non-zero
+     */
     public RecipeDrawable(DrawingRecipe recipe, float density) {
         this(recipe, density, 255, PorterDuff.Mode.SRC_IN, 0);
     }
@@ -172,92 +202,96 @@ public final class RecipeDrawable extends Drawable {
             if (fillPaint.getShader() != null) fillPaint.setShader(null);
             return;
         }
-        if ((float) bounds.right <= (float) bounds.left || (float) bounds.bottom <= (float) bounds.top) {
-            if (fillPaint.getShader() != null) fillPaint.setShader(null);
-            throw new IllegalArgumentException("bounds collapse at Canvas float precision");
-        }
+        try {
+            if ((float) bounds.right <= (float) bounds.left || (float) bounds.bottom <= (float) bounds.top) {
+                throw new IllegalArgumentException("bounds collapse at Canvas float precision");
+            }
 
-        StrokeSpec stroke = recipe.stroke();
-        float nextStrokeWidth = stroke == null ? 0f : resolve(stroke.width(), width, height);
-        if (nextStrokeWidth >= width || nextStrokeWidth >= height) {
-            if (fillPaint.getShader() != null) fillPaint.setShader(null);
-            throw new IllegalArgumentException("stroke is too wide for these bounds");
-        }
-        float inset = nextStrokeWidth / 2f;
-        shapeBounds.set(bounds.left + inset, bounds.top + inset,
-                bounds.right - inset, bounds.bottom - inset);
-        if (shapeBounds.width() <= 0f || shapeBounds.height() <= 0f) {
-            if (fillPaint.getShader() != null) fillPaint.setShader(null);
-            throw new IllegalArgumentException("shape bounds collapse at Canvas float precision");
-        }
-        strokeWidth = nextStrokeWidth;
-        if (strokePaint != null) strokePaint.setStrokeWidth(nextStrokeWidth);
+            StrokeSpec stroke = recipe.stroke();
+            float nextStrokeWidth = stroke == null ? 0f : resolve(stroke.width(), width, height);
+            if (nextStrokeWidth >= width || nextStrokeWidth >= height) {
+                throw new IllegalArgumentException("stroke is too wide for these bounds");
+            }
+            float inset = nextStrokeWidth / 2f;
+            shapeBounds.set(bounds.left + inset, bounds.top + inset,
+                    bounds.right - inset, bounds.bottom - inset);
+            if (shapeBounds.width() <= 0f || shapeBounds.height() <= 0f) {
+                throw new IllegalArgumentException("shape bounds collapse at Canvas float precision");
+            }
+            strokeWidth = nextStrokeWidth;
+            if (strokePaint != null) strokePaint.setStrokeWidth(nextStrokeWidth);
 
-        ShapeSpec shape = recipe.shape();
-        if (shape.kind() == ShapeSpec.Kind.ROUND_RECT) {
-            Length uniformLen = shape.uniformRadius();
-            if (uniformLen != null) {
-                float r = normalizeUniformRadius(shapeBounds.width(), shapeBounds.height(),
-                        resolve(uniformLen, width, height));
-                uniformRadius = true;
-                uniformRx = r;
-                uniformRy = r;
-            } else {
-                float[] buf = this.radius;
-                if (buf == null) {
-                    buf = new float[8];
-                    this.radius = buf;
-                }
-                for (int i = 0; i < 8; i++) buf[i] = resolve(shape.radiusAt(i), width, height);
-                CornerRadii.normalizeInto(shapeBounds.width(), shapeBounds.height(), buf, buf);
-                float rx0 = buf[0];
-                float ry0 = buf[1];
-                boolean uniform = true;
-                for (int i = 2; i < 8; i += 2) {
-                    if (buf[i] != rx0 || buf[i + 1] != ry0) {
-                        uniform = false;
-                        break;
+            ShapeSpec shape = recipe.shape();
+            if (shape.kind() == ShapeSpec.Kind.ROUND_RECT) {
+                Length uniformLen = shape.uniformRadius();
+                if (uniformLen != null) {
+                    float r = normalizeUniformRadius(shapeBounds.width(), shapeBounds.height(),
+                            resolve(uniformLen, width, height));
+                    uniformRadius = true;
+                    uniformRx = r;
+                    uniformRy = r;
+                } else {
+                    float[] buf = this.radius;
+                    if (buf == null) {
+                        buf = new float[8];
+                        this.radius = buf;
+                    }
+                    for (int i = 0; i < 8; i++) buf[i] = resolve(shape.radiusAt(i), width, height);
+                    CornerRadii.normalizeInto(shapeBounds.width(), shapeBounds.height(), buf, buf);
+                    float rx0 = buf[0];
+                    float ry0 = buf[1];
+                    boolean uniform = true;
+                    for (int i = 2; i < 8; i += 2) {
+                        if (buf[i] != rx0 || buf[i + 1] != ry0) {
+                            uniform = false;
+                            break;
+                        }
+                    }
+                    uniformRadius = uniform;
+                    if (uniform) {
+                        uniformRx = rx0;
+                        uniformRy = ry0;
+                    } else {
+                        if (roundedPath == null) roundedPath = new Path();
+                        roundedPath.addRoundRect(shapeBounds, buf, Path.Direction.CW);
                     }
                 }
-                uniformRadius = uniform;
-                if (uniform) {
-                    uniformRx = rx0;
-                    uniformRy = ry0;
-                } else {
-                    if (roundedPath == null) roundedPath = new Path();
-                    roundedPath.addRoundRect(shapeBounds, buf, Path.Direction.CW);
+            }
+            FillSpec fill = recipe.fill();
+            if (fill.kind() == FillSpec.Kind.LINEAR_GRADIENT) {
+                float startX = gradientCoordinate(bounds.left, fill.startX(), width);
+                float startY = gradientCoordinate(bounds.top, fill.startY(), height);
+                float endX = gradientCoordinate(bounds.left, fill.endX(), width);
+                float endY = gradientCoordinate(bounds.top, fill.endY(), height);
+                if (startX == endX && startY == endY) {
+                    throw new IllegalArgumentException("gradient endpoints collapse at these bounds");
+                }
+                if (!hasGradientShader || startX != gradStartX || startY != gradStartY
+                        || endX != gradEndX || endY != gradEndY) {
+                    if (gradientColors == null) {
+                        gradientColors = fill.colors();
+                        gradientStops = fill.stops();
+                    }
+                    gradientShader = new LinearGradient(startX, startY, endX, endY,
+                            gradientColors, gradientStops, Shader.TileMode.CLAMP);
+                    gradStartX = startX;
+                    gradStartY = startY;
+                    gradEndX = endX;
+                    gradEndY = endY;
+                    hasGradientShader = true;
+                    fillPaint.setShader(gradientShader);
+                } else if (fillPaint.getShader() != gradientShader) {
+                    fillPaint.setShader(gradientShader);
                 }
             }
+            hasGeometry = true;
+        } catch (RuntimeException failure) {
+            if (fillPaint.getShader() != null) fillPaint.setShader(null);
+            throw failure;
+        } catch (Error failure) {
+            if (fillPaint.getShader() != null) fillPaint.setShader(null);
+            throw failure;
         }
-        FillSpec fill = recipe.fill();
-        if (fill.kind() == FillSpec.Kind.LINEAR_GRADIENT) {
-            float startX = gradientCoordinate(bounds.left, fill.startX(), width);
-            float startY = gradientCoordinate(bounds.top, fill.startY(), height);
-            float endX = gradientCoordinate(bounds.left, fill.endX(), width);
-            float endY = gradientCoordinate(bounds.top, fill.endY(), height);
-            if (startX == endX && startY == endY) {
-                if (fillPaint.getShader() != null) fillPaint.setShader(null);
-                throw new IllegalArgumentException("gradient endpoints collapse at these bounds");
-            }
-            if (!hasGradientShader || startX != gradStartX || startY != gradStartY
-                    || endX != gradEndX || endY != gradEndY) {
-                if (gradientColors == null) {
-                    gradientColors = fill.colors();
-                    gradientStops = fill.stops();
-                }
-                gradientShader = new LinearGradient(startX, startY, endX, endY,
-                        gradientColors, gradientStops, Shader.TileMode.CLAMP);
-                gradStartX = startX;
-                gradStartY = startY;
-                gradEndX = endX;
-                gradEndY = endY;
-                hasGradientShader = true;
-                fillPaint.setShader(gradientShader);
-            } else if (fillPaint.getShader() != gradientShader) {
-                fillPaint.setShader(gradientShader);
-            }
-        }
-        hasGeometry = true;
     }
 
     /** Matches {@link CornerRadii#normalizeInto} bit-for-bit for eight identical corner radii without arrays. */
@@ -517,6 +551,12 @@ public final class RecipeDrawable extends Drawable {
         padding.set(m.paddingLeft(), m.paddingTop(), m.paddingRight(), m.paddingBottom());
         return (m.paddingLeft() | m.paddingTop() | m.paddingRight() | m.paddingBottom()) != 0;
     }
+    /**
+     * Intentionally reports an empty, zero-alpha outline to preserve the 1.0.0 visual contract
+     * across alpha, tint, gradient, and color-filter changes. Callers needing {@code clipToOutline}
+     * or elevation shadows for built-in convex shapes should use {@link RecipeRipples} or attach a
+     * container {@code ViewOutlineProvider}.
+     */
     @Override public void getOutline(Outline outline) {
         outline.setEmpty();
         // Alpha and color filters can change actual coverage; do not claim opacity.

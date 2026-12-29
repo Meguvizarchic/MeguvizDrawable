@@ -26,9 +26,18 @@ import java.util.Objects;
  * Opt-in managed adapter and static factories that bind {@link LumenPrismGlass} under the
  * ownership rules of a drawable {@link BindingScope}.
  *
+ * <p><b>Choosing an entry point:</b> use {@link #attach(BindingScope)} or
+ * {@link #attach(BindingScope, LumenSurfaceSession, boolean)} when binding multiple prism Views
+ * under one scope (or when the bridge should own and close a dedicated {@link LumenSurfaceSession});
+ * pass {@code ownsSession = false} whenever sharing a session with other code. Use the one-shot
+ * static {@link #bind(BindingScope, View, LumenPalette, LumenPrismOptions, LumenSurfaceSession, View)}
+ * factories for a single prism View without managing a bridge object.</p>
+ *
  * <p>Every call strictly enforces the main thread (and the thread that created the adapter),
  * rolls back the scope claim on any construction failure, detects host background replacement,
- * promotes fatal {@link Error}s during teardown, and makes {@link #close()} idempotent.</p>
+ * clears View references on {@link Registration#close()}, promotes fatal {@link Error}s during
+ * teardown, and makes {@link #close()} idempotent. Never store a {@link Registration} as a value in
+ * a {@code WeakHashMap<View, ...>} keyed by its target View.</p>
  */
 public final class LumenPrismBridge implements AutoCloseable {
     /** The default scope key claimed for a prism glass surface. */
@@ -324,7 +333,7 @@ public final class LumenPrismBridge implements AutoCloseable {
         private final Thread owner;
         private final PrismBackend backend;
         private final BindingScope.Claim claim;
-        private final View view;
+        private View view;
         private RegistrationCloser scopeCloser;
         private LumenPalette appliedPalette;
         private LumenPrismOptions appliedOptions;
@@ -442,6 +451,7 @@ public final class LumenPrismBridge implements AutoCloseable {
             } catch (Error error) {
                 failure = LumenSurfaceBridge.accumulate(failure, error);
             } finally {
+                view = null;
                 if (bridge != null) bridge.forget(this);
             }
             if (failure instanceof Error) throw (Error) failure;
@@ -449,8 +459,19 @@ public final class LumenPrismBridge implements AutoCloseable {
         }
 
         private void bindNow(View source) {
-            glass = backend.create(view, appliedPalette, appliedOptions, source);
-            installed = backend.backgroundOf(view);
+            BoundPrism created = backend.create(view, appliedPalette, appliedOptions, source);
+            Object bg;
+            try {
+                bg = backend.backgroundOf(view);
+            } catch (RuntimeException failure) {
+                created.close();
+                throw failure;
+            } catch (Error failure) {
+                created.close();
+                throw failure;
+            }
+            glass = created;
+            installed = bg;
         }
 
         private void abandon() {
@@ -470,6 +491,8 @@ public final class LumenPrismBridge implements AutoCloseable {
                 failure = LumenSurfaceBridge.accumulate(failure, error);
             } catch (Error error) {
                 failure = LumenSurfaceBridge.accumulate(failure, error);
+            } finally {
+                view = null;
             }
             if (failure instanceof Error) throw (Error) failure;
             if (failure != null) throw (RuntimeException) failure;

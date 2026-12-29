@@ -30,5 +30,5 @@
 
 1. 竞争模式离散度大，只作方向参考；只有 `mode=single` 的中位数/p95 被文档引用。
 2. 没有 p50/p95/p99 的完整分布落盘，没有 bootstrap 置信区间；`benchmark/analyze.py` 期望的是 `median_paired_delta_percent` 列，与本目录 CSV 的列不同，**尚未接线**，不能拿它直接汇总本目录数据。
-3. 仓库自带的性能脚本是 PowerShell（`*.ps1`），本机 macOS/Zsh 不能直接跑；本 README 的 `javac`/`java` 命令是等价的手动复现路径。补齐跨平台 `sh` 驱动属于下一轮工作。
+3. 本目录历史运行当时仅有 PowerShell（`*.ps1`）脚本；现仓库已补齐跨平台 Linux/macOS 驱动 `benchmark/run-probes.sh`（并纳入 `.github/workflows/ci.yml` 的 `--compile-only` 检查），上述 `javac`/`java` 命令保留为等价的手动复现路径。
 4. 分配数来自 HotSpot `ThreadMXBean`，不是 ART 的 `Debug.startAllocCounting()`；「零额外分配」的说法只对被测量的构造路径成立。

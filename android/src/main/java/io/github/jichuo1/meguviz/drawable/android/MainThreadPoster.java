@@ -14,8 +14,13 @@ import android.os.Looper;
 import io.github.jichuo1.meguviz.drawable.cache.FlightCache;
 
 /**
- * Delivers {@link FlightCache} results on the main thread. A cache shared by several screens uses one
- * poster; each subscriber still decides, on the main thread, whether the result is wanted.
+ * Delivers {@link FlightCache} results on the Android main thread.
+ *
+ * <p>Thread-safe and stateless: all instances share a lazily initialized static {@link Handler}
+ * bound to {@link Looper#getMainLooper()} (re-created only if the main looper identity changes,
+ * such as across Robolectric test runs). A cache shared by several screens uses one poster; each
+ * subscriber still decides on the main thread via {@link FlightCache.Subscriber#isCurrent()}
+ * whether the result is wanted.</p>
  */
 public final class MainThreadPoster implements FlightCache.OwnerPoster {
     private static volatile Handler shared;

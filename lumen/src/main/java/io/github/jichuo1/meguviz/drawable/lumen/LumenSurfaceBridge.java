@@ -40,14 +40,18 @@ import java.util.Objects;
  *       installed and reports {@link Registration.Status#LOST}. Lumen unbinds on detach and does not
  *       rebind on its own; the registration reports {@link Registration.Status#UNBOUND} and
  *       {@link Registration#refresh} binds again with the latest options and enhancements.</li>
- *   <li><b>Release.</b> Closing the scope closes every registration and its claim. A shared session
- *       is never closed or paused unless the bridge was told it owns it. Closing a binding after the
- *       host replaced the background leaves the host's drawable in place (Lumen restores only its
- *       own).</li>
+ *   <li><b>Release.</b> Closing the scope closes every registration and its claim, and clears the
+ *       registration's View/source references to avoid retaining detached View trees. Always pass
+ *       {@code ownsSession = false} for a shared {@link LumenSurfaceSession} so closing this bridge
+ *       never pauses or closes the shared session. Closing a binding after the host replaced the
+ *       background leaves the host's drawable in place (Lumen restores only its own).</li>
  * </ul>
  *
- * <p>Every method must run on the thread that created the bridge, which is also Lumen's required
- * thread (the main thread).</p>
+ * <p>Use {@link #bind} when sampling a {@link View} (nullable) and {@link #bindSource} when
+ * sampling an explicit {@link LumenContentSource} (named separately to avoid Java overload
+ * ambiguity on {@code bind(view, options, null)}). Never store a {@link Registration} as a value in
+ * a {@code WeakHashMap<View, ...>} keyed by its target View. Every method must run on the thread
+ * that created the bridge, which is also Lumen's required thread (the main thread).</p>
  */
 public final class LumenSurfaceBridge implements AutoCloseable {
     /** The scope key used by {@link #bind(View, LumenSurfaceOptions, View)}. */
@@ -126,7 +130,11 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         return bindInternal(key, view, options, source, null, enhancements);
     }
 
-    /** Binds {@code view}'s background under {@value #BACKGROUND} using an explicit {@link LumenContentSource}. */
+    /**
+     * Binds {@code view}'s background under {@value #BACKGROUND} using an explicit non-null
+     * {@link LumenContentSource} (named {@code bindSource} to prevent Java overload ambiguity with
+     * {@code bind(view, options, null)}).
+     */
     public Registration bindSource(View view, LumenSurfaceOptions options, LumenContentSource source) {
         return bindSource(BACKGROUND, view, options, source);
     }
@@ -260,10 +268,17 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         if (failure != null) throw (RuntimeException) failure;
     }
 
+    private static boolean isFatal(Throwable error) {
+        return error instanceof VirtualMachineError
+                || error instanceof ThreadDeath
+                || error instanceof LinkageError;
+    }
+
     static Throwable accumulate(Throwable first, Throwable next) {
         if (first == null) return next;
         if (next == first) return first;
-        if (next instanceof Error && !(first instanceof Error)) {
+        if ((next instanceof Error && !(first instanceof Error))
+                || (isFatal(next) && !isFatal(first))) {
             next.addSuppressed(first);
             return next;
         }
@@ -373,9 +388,9 @@ public final class LumenSurfaceBridge implements AutoCloseable {
 
         private final LumenSurfaceBridge bridge;
         private final BindingScope.Claim claim;
-        private final View view;
-        private final View source;
-        private final LumenContentSource contentSource;
+        private View view;
+        private View source;
+        private LumenContentSource contentSource;
         private LumenSurfaceOptions desired;
         private LumenSurfaceOptions applied;
         private LumenSurfaceEnhancements desiredEnhancements;
@@ -483,6 +498,7 @@ public final class LumenSurfaceBridge implements AutoCloseable {
             } catch (Error error) {
                 failure = accumulate(failure, error);
             } finally {
+                clearTargets();
                 bridge.forget(this);
             }
             if (failure instanceof Error) throw (Error) failure;
@@ -490,10 +506,21 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         }
 
         private void bindNow() {
-            binding = contentSource != null
+            BoundSurface next = contentSource != null
                     ? bridge.backend.bindSource(view, desired, contentSource, desiredEnhancements)
                     : bridge.backend.bindView(view, desired, source, desiredEnhancements);
-            installed = bridge.backend.backgroundOf(view);
+            Object bg;
+            try {
+                bg = bridge.backend.backgroundOf(view);
+            } catch (RuntimeException failure) {
+                next.close();
+                throw failure;
+            } catch (Error failure) {
+                next.close();
+                throw failure;
+            }
+            binding = next;
+            installed = bg;
             applied = desired;
             appliedEnhancements = desiredEnhancements;
         }
@@ -515,9 +542,17 @@ public final class LumenSurfaceBridge implements AutoCloseable {
                 failure = accumulate(failure, error);
             } catch (Error error) {
                 failure = accumulate(failure, error);
+            } finally {
+                clearTargets();
             }
             if (failure instanceof Error) throw (Error) failure;
             if (failure != null) throw (RuntimeException) failure;
+        }
+
+        private void clearTargets() {
+            view = null;
+            source = null;
+            contentSource = null;
         }
 
         private UpdateResult apply() {
@@ -537,14 +572,15 @@ public final class LumenSurfaceBridge implements AutoCloseable {
                 if (optionsChanged) {
                     binding.update(desired);
                     applied = desired;
+                    // Refresh immediately so a subsequent updateEnhancements() failure cannot leave
+                    // a stale installed reference and trigger a false LOST on the next status/refresh.
+                    installed = binding.isBound() ? bridge.backend.backgroundOf(view) : null;
                 }
                 if (enhancementsChanged) {
                     binding.updateEnhancements(desiredEnhancements);
                     appliedEnhancements = desiredEnhancements;
+                    installed = binding.isBound() ? bridge.backend.backgroundOf(view) : null;
                 }
-                // Lumen swaps the View background when toggling options.enabled; refresh the
-                // recorded background so subsequent status/update checks do not report false LOST.
-                installed = binding.isBound() ? bridge.backend.backgroundOf(view) : null;
                 return UpdateResult.UPDATED;
             }
             // Lumen is not bound: it unbound on detach, the session closed, or a newer binding superseded it.

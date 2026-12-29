@@ -8,7 +8,16 @@
 
 package io.github.jichuo1.meguviz.drawable.model;
 
-/** Immutable recipe for one built-in shape with a fill and optional centered stroke. */
+/**
+ * Immutable, value-comparable drawing recipe for one built-in shape with a fill, optional centered
+ * stroke, and fixed {@link LayoutMetrics}.
+ *
+ * <p>Safe to share across threads and hoist into {@code static final} constants; {@link #hashCode()}
+ * is lazily cached and deterministic across processes. Prefer {@link #of(ShapeSpec, FillSpec)} or
+ * {@link #of(ShapeSpec, FillSpec, StrokeSpec)} over passing {@link LayoutMetrics#unspecified()} to
+ * the 4-argument constructor to avoid allocating an extra {@link LayoutMetrics} or intermediate
+ * recipe.</p>
+ */
 public final class DrawingRecipe {
     private final ShapeSpec shape;
     private final FillSpec fill;
@@ -20,6 +29,13 @@ public final class DrawingRecipe {
     /** Lazily cached {@link #hashCode()}; 0 means not computed yet (the String idiom, benign race). */
     private int hash;
 
+    /**
+     * Full constructor for recipes with custom {@link LayoutMetrics}. For default unspecified
+     * metrics, prefer {@link #of(ShapeSpec, FillSpec)} or {@link #of(ShapeSpec, FillSpec, StrokeSpec)}.
+     *
+     * @param stroke optional centered stroke, or {@code null} for no stroke
+     * @throws NullPointerException if {@code shape}, {@code fill}, or {@code metrics} is null
+     */
     public DrawingRecipe(ShapeSpec shape, FillSpec fill, StrokeSpec stroke, LayoutMetrics metrics) {
         if (shape == null || fill == null || metrics == null) {
             throw new NullPointerException("shape, fill and metrics are required");
@@ -30,8 +46,8 @@ public final class DrawingRecipe {
         this.metrics = metrics;
     }
     /**
-     * Shape and fill only: no stroke and {@link LayoutMetrics#unspecified() unspecified} metrics.
-     * Equal to {@code new DrawingRecipe(shape, fill, null, LayoutMetrics.unspecified())} and
+     * Fast path for shape and fill only: no stroke and {@link LayoutMetrics#unspecified() unspecified}
+     * metrics. Equal to {@code new DrawingRecipe(shape, fill, null, LayoutMetrics.unspecified())} and
      * allocates nothing beyond the returned recipe. The default metrics is a private constant,
      * equal by value but not by identity to {@link LayoutMetrics#unspecified()}.
      */
@@ -39,20 +55,29 @@ public final class DrawingRecipe {
         return new DrawingRecipe(shape, fill, null, DEFAULT_METRICS);
     }
     /**
-     * Shape, fill and optional stroke with {@link LayoutMetrics#unspecified() unspecified} metrics.
-     * Equal to {@code of(shape, fill).withStroke(stroke)} without allocating an intermediate recipe.
+     * Single-allocation fast path for shape, fill, and optional stroke with
+     * {@link LayoutMetrics#unspecified() unspecified} metrics. Equal to
+     * {@code of(shape, fill).withStroke(stroke)} without allocating an intermediate recipe.
      */
     public static DrawingRecipe of(ShapeSpec shape, FillSpec fill, StrokeSpec stroke) {
         return new DrawingRecipe(shape, fill, stroke, DEFAULT_METRICS);
     }
-    /** A recipe equal to this one with {@code stroke} (null removes the stroke). This recipe is unchanged. */
+    /**
+     * Returns a recipe equal to this one with {@code stroke} ({@code null} removes the stroke),
+     * returning {@code this} without allocation if the stroke is unchanged. This recipe is immutable.
+     */
     public DrawingRecipe withStroke(StrokeSpec stroke) {
         if (this.stroke == stroke || (this.stroke != null && this.stroke.equals(stroke))) {
             return this;
         }
         return new DrawingRecipe(shape, fill, stroke, metrics);
     }
-    /** A recipe equal to this one with {@code metrics}. This recipe is unchanged. */
+    /**
+     * Returns a recipe equal to this one with {@code metrics}, returning {@code this} without
+     * allocation if the metrics are unchanged. This recipe is immutable.
+     *
+     * @throws NullPointerException if {@code metrics} is null
+     */
     public DrawingRecipe withMetrics(LayoutMetrics metrics) {
         if (metrics == null) {
             throw new NullPointerException("shape, fill and metrics are required");

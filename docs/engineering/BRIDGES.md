@@ -1,79 +1,101 @@
 # 桥接模块与接口对齐表
 
-对应计划 MD-043、MD-044、MD-045 与跨库协作合同。各桥接模块均为独立可选制品；基础库 `meguviz-drawable-core` 与 `meguviz-drawable-android` 不反向依赖任何桥接模块或上游运行时。
+各桥接模块均为独立可选制品；基础库 `meguviz-drawable-core` 与 `meguviz-drawable-android` 不反向依赖任何桥接模块或上游运行时，且保持纯 Java 8、零 `kotlin-stdlib`。
 
-设计原则：不复制上游内部对象图，仅调用上游公开 API。`meguviz-drawable-compose`、`meguviz-drawable-meguviz-android` 与 `meguviz-drawable-meguviz-ui` 已随基础库统一发布至 Maven Central `1.2.0`，并由家族 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 管理版本；`meguviz-drawable-lumen` 暂未进入 Central，保留源码构建。
+设计原则：不复制上游内部对象图，仅调用上游公开 API。`meguviz-drawable-compose`、`meguviz-drawable-meguviz-android` 与 `meguviz-drawable-meguviz-ui` 已随基础库发布至 Maven Central `1.2.0`（`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`）；`meguviz-drawable-lumen` 已全面切换至 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack），目前保留源码构建。
+
+> **双轨口径**：已发布 Central `1.2.0` 桥接制品由 Kotlin `2.4.21`（元数据 `2.4.0`，消费方 `2.3+`）编译；当前 `main` 分支采用 Gradle `9.9.4` / AGP `9.5.3` / Kotlin `2.5.0`（元数据 `2.5.0`，源码构建 Kotlin 消费方须 `2.4+`）/ Java 17。下文标注 **`[main/下版]`** 的新增 API 与优化位于 `main`，尚未进入不可变的 Central `1.2.0` 制品。
 
 ## 制品一览与发布口径
 
-| 制品 | 上游依赖 | minSdk | 语言 | Central `1.2.0` 状态 |
+| 制品 | 上游依赖（零 JitPack） | minSdk | 语言 / 字节码 | Central 状态 |
 | --- | --- | --- | --- | --- |
-| `meguviz-drawable-compose` | Compose BOM `2026.09.00`（`runtime`、`ui`、`ui-graphics`），Kotlin `2.4.21` | `23` | Kotlin | 已发布（纳入 `meguviz-bom:1.2.0`） |
-| `meguviz-drawable-meguviz-android` | `meguviz-android-runtime:1.2.0`（含共享唤醒停摆修复） | `27` | Java | 已发布（纳入 `meguviz-bom:1.2.0`） |
-| `meguviz-drawable-meguviz-ui` | `meguviz-ui-core:1.2.0` | `27` | Kotlin | 已发布（纳入 `meguviz-bom:1.2.0`） |
-| `meguviz-drawable-lumen` | 仓库 `libs.versions.toml` 当前固定 JitPack `lumen-engine:1.5.5`；`Lumen` `1.6.2` 亦已独立上线 Central | `27` | Java | **未入 Central（仅源码/本地构建）** |
+| `meguviz-drawable-compose` | Compose BOM `2026.09.00`（`runtime`、`ui`、`ui-graphics`） | `23` | Kotlin / Java 17 | `1.2.0` 已发布（纳入 `meguviz-bom:1.2.0`） |
+| `meguviz-drawable-meguviz-android` | `io.github.jichuo1.meguviz:meguviz-android-runtime:1.2.0` | `27` | 纯 Java / Java 17 | `1.2.0` 已发布（纳入 `meguviz-bom:1.2.0`） |
+| `meguviz-drawable-meguviz-ui` | `io.github.jichuo1.meguviz:meguviz-ui-core:1.2.0` | `27` | Kotlin / Java 17 | `1.2.0` 已发布（纳入 `meguviz-bom:1.2.0`） |
+| `meguviz-drawable-lumen` | Maven Central `io.github.jichuo1:lumen-engine:1.6.6` | `27` | 纯 Java / Java 17 | **未入 Central（仅源码/本地构建）** |
 
 > **说明**：
-> - `meguviz-android-runtime:1.2.0`、`meguviz-ui-core:1.2.0`、`meguviz-drawable-core:1.2.0`、`meguviz-drawable-android:1.2.0`、上述三座桥接制品与 `meguviz-bom:1.2.0` 现均已发布至 Maven Central；生产消费请以 Central 实际字节与哈希为准（不要将历史本地候选的临时 SHA 当作不可变发布哈希）。
-> - `meguviz-drawable-lumen` 因仓库构建仍钉住 JitPack `lumen-engine:1.5.5`（Central 制品不允许依赖外部 JitPack 坐标）且依赖 `core 1.2.0` 新增的 `BindingScope.claim`，暂未进入 `1.2.0` Central 发布包；需要源码构建时请使用 `-Pmeguviz.profile=bridges`。
+> - `meguviz-drawable-lumen` 已彻底移除 JitPack 依赖并直接解析 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`。其暂未纳入当前 `centralBundle` 的唯一剩余原因是 `centralBundle` 通过 `-Pmeguviz.againstPublished=true` 针对已发布的 `1.0.0` 基础库构建，而 `:lumen` 依赖 `core 1.2.0` 起新增的 `BindingScope.claim`（见根 `build.gradle.kts`）。源码构建请使用 `-Pmeguviz.profile=bridges`。
+> - 严禁在任意桥接调用侧把 `RecipeBackground`、`RecipeForeground`、`MeguvizBinding`、`LumenSurfaceBridge.Registration` 或 `LumenPrismBridge.Registration` 存入 `WeakHashMap<View, ...>`，以免形成反向强引用泄漏环。
 
-## Compose 桥（MD-043）
+## Compose 桥（`meguviz-drawable-compose`）
 
-`RecipePainter` 继承 `Painter`，渲染仍走 `RecipeDrawable`，Compose 端不引入第二套渲染器；`rememberRecipePainter` 负责按组合作用域缓存。
+`RecipePainter` 继承 `Painter`，渲染仍走 `RecipeDrawable`，Compose 端不引入第二套渲染器；`rememberRecipePainter` 按组合作用域管理生命周期。
 
-| 输入变化 | 处理方式 | 依据 |
+| 输入变化 / 边界 | 处理方式 | 依据 |
 | --- | --- | --- |
 | `recipe`（按值）、`density`、`mirrorInRtl` | 重建新 `RecipePainter`，旧实例在组合遗忘时自动 `close()` | `RecipeDrawable` 固定配方与密度 |
-| `state`（`DrawableState`） | 原地更新同一个 `RecipePainter`，外观未变则不触发重绘 | 设备合同验证切换前后实例不变 |
-| 尺寸（`Size`） | 绘制时四舍五入为整数像素边界 | 后端基于整数 `Rect` 运算 |
+| `state`（`DrawableState`） | 原地更新同一个 `RecipePainter`，外观未变则不触发重绘 | 状态相等时跳过 `SideEffect` |
+| 尺寸（`Size`）与极端几何 | 绘制时四舍五入为整数像素边界；`[main]` 在 `onDraw` 前守卫非有限尺寸、超宽描边、非有限 DP 圆角及极小尺寸下线性渐变端点坍塌（安全跳过绘制而不崩溃） | 保护 Compose 帧循环不被 `RecipeDrawable.setBounds` 异常击穿 |
 | 布局方向 | 仅当 `mirrorInRtl == true` 且为 RTL 时水平翻转绘制，不进入缓存键 | 配方本身与方向无关 |
 | `alpha`、`ColorFilter` | `applyAlpha` / `applyColorFilter` 直接转发至 drawable，不额外触发二次重绘 | 同值守卫避免多余 `invalidate` |
 
-离开组合时 `close()` 会移除 drawable callback 并将可见性设为 `false`，之后绘制为空操作并忽略迟到的状态赋值。纯 View 工程引入 `meguviz-drawable-android` 时不会传递引入任何 Compose 或 Kotlin 依赖。
+离开组合时 `close()` 会移除 drawable callback 并将可见性设为 `false`，之后绘制为空操作并忽略迟到的状态赋值。纯 View 工程引入 `meguviz-drawable-android` 不会传递引入任何 Compose 或 Kotlin 依赖。
 
-## MeguvizAndroid 桥（MD-044，运行时部分）
+## MeguvizAndroid 桥（`meguviz-drawable-meguviz-android`）
 
-`MeguvizBinding` 将 `BindingScope` 接入 MeguvizAndroid 的三大权威组件，不自建线程、Handler 或帧回调。
+`MeguvizBinding` 将 `BindingScope` 接入 `MeguvizAndroid` 的三大权威组件，不自建线程、Handler 或帧回调。
 
-仅在主线程提交且不注册自定义 provider 注册表的宿主，可使用两参便捷入口 `MeguvizBinding.create(lifecycle, resources)`（内部等价于传入 `null` 邮箱、恒为 `0` 修订号的 `RegistrySource` 及 `ownerEpoch = 0`；传入 `ViewScope` 时写作 `MeguvizBinding.create(scope.lifecycle(), scope.resources().state())`）。若需后台线程异步准备并在下一帧回主线程安装，使用五参 `create(lifecycle, resources, mailbox, registry, ownerEpoch)` 并调用 `post(...)`。
+- **纯主线程简写**：`MeguvizBinding.create(lifecycle, resources)`（等价于 `mailbox = null`、恒为 `0` 修订号的 `RegistrySource`、`ownerEpoch = 0`；对接 `ViewScope` 写作 `MeguvizBinding.create(scope.lifecycle(), scope.resources().state())`）。
+- **异步帧安装**：五参 `create(lifecycle, resources, mailbox, registry, ownerEpoch)` 并调用 `begin(key)` + `post(...)`。**请复用同一个 `MeguvizBinding` 实例**以享受以下 `[main]` 快路径：
+  - **同纪元共享 `BindingLease`**：同一 attach/rebind/resource/theme 纪元内所有 `begin(key)` 共享同一张 `BindingLease` 与 `WorkToken`，仅在纪元推进时轮换关闭旧租约，消除每请求创建/关闭租约的开销；
+  - **双槽无锁 `PostedWork` + `ReleaseWork` 池**：`post` 复用最多 2 组预绑 `ReleaseWork` 的 `PostedWork`（`AtomicReferenceFieldUpdater` `getAndSet`/`CAS`，无 ABA，`volatile boolean closed` 终态撤回，释放器先清载荷且抛错不回池），结合 `core` 侧 `RequestStamp.EpochSnapshot`（`64 B → 32 B`），宿主探针实测 `begin()` 降至 `64 B`、`begin+post+drain+frame` 降至 `185.3 B`（default）/ `208.0 B`（raw），详见 [PERFORMANCE_GUIDE.md](PERFORMANCE_GUIDE.md)；
+  - **`commit()` 直接双门禁校验**：直接核对 `lifecycle.isCurrent(token)` 与 `lifecycle.isActive()`，不再构造每调用闭包与单元素数组。
 
 | 上游权威 | 采用字段 | 映射对象 |
 | --- | --- | --- |
-| `ResourceState.dependencies(ALL)` | 两个 `EpochDomain` 的 `epoch()` 之和 | `BindingEnvironment.resourceRevision`（单调递增，任何失效均改变修订号） |
+| `ResourceState.dependencies(ALL)` | 两个 `EpochDomain` 的 `epoch()` 之和 | `BindingEnvironment.resourceRevision`（按 `EpochDomain.matches` 增量复用不可变 `BindingEnvironment`） |
 | `ResourceState.snapshot().densityDpi` | `densityDpi / 160f` | `density()`，供 `RecipeDrawable` 使用 |
 | 调用方 `RegistrySource` | `revision()` | `BindingEnvironment.registryRevision` |
 | `LifecycleScope.isActive()` | `sync()` 对齐 | 不活跃则 `suspend`，恢复则 `resume` |
-| `LifecycleScope.lease(ALL, 资源域)` / `WorkToken` | 每次请求关联一个租约 | `commit`/`post` 需同时通过 `WorkToken` 与 `BindingScope` 的 `RequestStamp` 双重校验 |
-| `LifecycleScope.own(Registration)` | 生命周期关闭时级联关闭桥与 `BindingScope` | 仅在槽位仍为本库所有时清除 |
-| `BoundedMailbox.offerState` | 按 `key` 分配 `Slot` | `post` 仅保留最新项；被替换/拒绝/丢弃时在对应线程执行线程安全的 `releaser` |
+| `LifecycleScope.lease(ALL, 资源域)` / `WorkToken` | 同纪元共享租约（`[main]`） | `commit`/`post` 同时通过 `WorkToken` 与 `BindingScope` `RequestStamp` 双重校验 |
+| `LifecycleScope.own(Registration)` | 生命周期关闭时级联关闭桥与 `BindingScope` | 仅在槽位仍为本库所有时清除；异常合并优先提升 Fatal `Error` |
+| `BoundedMailbox.offerState` | 按 `key` 分配 `Slot`（上限 64） | `post` 仅保留最新项；被替换/拒绝/丢弃时执行线程安全的 `releaser` |
 
-**与上游的有意差异**：`LifecycleScope.commit` 回调若抛异常会关闭整个 `LifecycleScope`，`MeguvizBinding.commit` 在回调内捕获后先释放结果再重抛，避免单个绑定失败拖垮同属该窗口的其他绑定；`post` 中若传入了 `Listener`，异常转交 `Listener.onFailure` 而不关闭共享邮箱。此外，View 分离使 `attach` 代次变化，令牌立即失效并返回 `STALE`；仅 `setStarted(false)` 等不改代次的暂停状态返回 `INACTIVE`。
+**与上游的有意差异**：`LifecycleScope.commit` 回调若抛异常会关闭整个 `LifecycleScope`，`MeguvizBinding.commit` 先释放结果再重抛而不关闭共享生命周期；`post` 传入 `Listener` 时，非致命异常转交 `Listener.onFailure` 而不关闭共享邮箱（Fatal `Error` 仍立即重抛）。View 分离导致 `attach` 代次变化时令牌失效返回 `STALE`；仅 `setStarted(false)` 等不改代次的暂停返回 `INACTIVE`。
 
-## MeguvizUI 桥（MD-044，属性所有权部分）
+## MeguvizUI 桥（`meguviz-drawable-meguviz-ui`）
 
-`UiSession.bindRecipeBackground(ref)` 返回 `RecipeBackground`，以 `MeguvizUI` 属性机制管理 View 背景（默认属性 ID `"background"`，`PropertyOwnership.EXCLUSIVE`、可合并、按值判等、资源敏感）。`MeguvizUI` 负责帧调度与作用域失效时机，本模块决定安装行为：
+本模块以 `MeguvizUI` 属性机制管理 View 背景与前景：
 
+- **`UiSession.bindRecipeBackground(ref, padding = PRESERVE_HOST, propertyId = "background")`**（Central `1.2.0`）：返回 `RecipeBackground`，以 `PropertyOwnership.EXCLUSIVE` 占用 `"background"`（与 `LumenUiBridge` 共享同一 `UiSession` 节点的 `"background"` 互斥槽，重复绑定会显式抛冲突异常）。
+- **`UiSession.bindRecipeForeground(ref, propertyId = "foreground")`**（**`[main/下版]`**）：返回 `RecipeForeground`，以 `PropertyOwnership.EXCLUSIVE` 占用 `"foreground"`，可与 `bindRecipeBackground` 或 `LumenUiBridge` 在同一 View 上零冲突共存。API 23+ 委托 `ViewSlots.foreground(view)`（不触碰 View padding）；API < 23 自动安全降级为 no-op 绑定（`isSupported == false`、`isOwned == false`，`submit`/`reclaim`/`close` 均安全不抛异常）。
+
+两者共有的所有权与密度快路径：
 - 等值配方由属性绑定跳过；调用 `invalidate()` 后若配方与密度均未变，仍保留已安装的 `RecipeDrawable`。
-- 当 View 的 `densityDpi` 变化时，即使配方值相等也不再跳过，下次提交会按新密度重建 drawable。
-- 宿主在外部覆盖背景后，`isOwned` 立即变为 `false`，后续写入不会覆盖宿主背景；调用 `reclaim()` 会同时清掉绑定等值缓存，使随后提交同一配方时也能正常收回所有权。
-- 与 Lumen 的 `reserveProperties("background")` 或其他绑定重复声明同一属性 ID 时，由 `MeguvizUI` 注册表显式拒绝冲突。
-- View 释放、节点 `rebind` 或会话关闭时自动关闭绑定，且仅在当前背景仍是本绑定安装的实例时将其清除。
+- **`[main]` 复合密度追踪与工厂复用**：同时编码 `(densityDpi, floatToRawIntBits(density))` 检测离散 DPI 与浮点缩放变化（且仅在写入成功后提交密度状态，异常或 `NOT_OWNED` 不污染缓存），复用单例 `SlotBinding.Factory` 消除每次写入的闭包分配。
+- 宿主在外部覆盖背景/前景后，`isOwned` 立即变为 `false`，后续写入绝不误覆盖宿主对象；调用 `reclaim()` 会先 `binding.invalidate()` 清掉等值缓存，使随后提交同一配方时也能收回所有权。
+- View 释放、节点 `rebind` 或会话关闭时自动关闭绑定，且仅在槽位仍为本绑定安装的实例时将其清除。
 
-## Lumen 桥（MD-045，仅源码构建）
+## Lumen 桥（`meguviz-drawable-lumen`，源码构建，依赖 Central `lumen-engine:1.6.6`）
 
-`LumenSurfaceBridge` 仅接管 `BindingScope.claim(key)` 独占登记，材质、采样与动画决策仍由 Lumen 自身控制。通过真实会话探针（`LumenProbe`）观测到的核心行为如下：
+### 1. `LumenSurfaceBridge`（表面会话桥）
+
+`LumenSurfaceBridge` 通过 `BindingScope.claim(key)` 独占属性登记（默认 key `"background"`），材质、采样与动画仍由 Lumen 控制。`[main/下版]` 在完整保留 `1.0.0` `bind([key,] view, options, View source)` 签名的基础上新增：
+- **`LumenSurfaceEnhancements` 绑定重载**：`bind([key,] view, options, View source, LumenSurfaceEnhancements)`；
+- **`LumenContentSource` 绑定重载**：`bindSource([key,] view, options, LumenContentSource)` 与 `bindSource([key,] view, options, LumenContentSource, LumenSurfaceEnhancements)`（使用独立方法名 `bindSource` 避免 Java 调用 `bind(view, options, null)` 的重载二义性）；
+- **`Registration` 增量方法**：`enhancements()`、`updateEnhancements(LumenSurfaceEnhancements)` 与原子 `update(LumenSurfaceOptions, LumenSurfaceEnhancements)`（`options.enabled` 切换或后续异常后即时同步 `installed` 避免假 `LOST`；`close()`/`abandon()` 清空 `view`/`source`/`contentSource` 防句柄滞留泄漏，并优先提升 Fatal `Error`）。
 
 | 实际观测行为 | 桥接层处理方式 |
 | --- | --- |
-| `bind` 将 View 背景替换为 Lumen `SurfaceDrawable`，`update` 复用同一实例 | 首次绑定后记录所装背景引用；`update` 仅在 `options` 变化时透传给 Lumen |
+| `bind` 将 View 背景替换为 Lumen `SurfaceDrawable`，`update` 复用同一实例 | 记录已安装背景引用；`update`/`updateEnhancements` 仅在配置变化时透传给 Lumen |
 | 宿主替换背景后，Lumen 原生 `isBound()` 仍可能返回 `true` | 桥接对比 `view.getBackground()` 与已记录实例，立即报告 `LOST` 并停止写入 |
-| View 分离时 Lumen 自动解绑并恢复原背景，重附着后不会自发重绑 | 状态转为 `UNBOUND`；重附着后调用 `refresh()` 以最新选项重绑并返回 `REBOUND` |
-| 对同一 View 再次 `bind` 会顶替旧绑定 | 每次登记独占唯一 `key`，关闭旧登记不会影响后继新登记 |
-| 会话已关闭时直接调用原生 `bind` 可能返回无效绑定而不抛错 | 桥接层在占用 `key` 前检查 `session.isClosed()` 并抛出 `IllegalStateException` |
+| View 分离时 Lumen 自动解绑并恢复原背景，重附着后不会自发重绑 | 状态转为 `UNBOUND`；重附着后调用 `refresh()` 按原 `source`/`contentSource` + 最新选项/增强重绑并返回 `REBOUND` |
+| 会话已关闭时直接调用原生 `bind` 可能返回无效绑定而不抛错 | 桥接在占用 `key` 前检查 `session.isClosed()` 并抛出 `IllegalStateException` |
 
-使用共享 `LumenSurfaceSession` 时请将 `ownsSession` 设为 `false`，桥接关闭时不会暂停或销毁共享会话。
+使用共享 `LumenSurfaceSession` 时**必须**将 `ownsSession` 设为 `false`，桥接关闭时不会暂停或销毁共享会话。
+
+### 2. `LumenPrismBridge`（棱镜玻璃桥，`[main/下版]`）
+
+面向 Central `lumen-engine:1.6.6` 的 `LumenPrismGlass` 提供 opt-in 托管适配器与一次性静态工厂，均严格检查主线程（`Looper.getMainLooper().getThread()` + owner 线程）、失败完整回滚 `BindingScope.Claim`、检测宿主替换背景（`isOwned()`）、`close()` 幂等清理 View 引用并提升 Fatal `Error`：
+- **托管多视图**：`LumenPrismBridge.attach(scope)` 或 `LumenPrismBridge.attach(scope, session, ownsSession)`，随后调用 `bridge.bind([key,] view, palette, options, source)`；
+- **一次性单视图**：`LumenPrismBridge.bind(scope, [key,] view, palette, options, session, source)`；
+- **`Registration` 操作**：`key()`、`options()`、`palette()`、`isClosed()`、`isOwned()`、`update(LumenPrismOptions)`（幂等）、`updatePalette(LumenPalette)`（幂等）、`notifyPositionChanged()`、`setMaterialOpacity(float)`、`close()`。
+
+> 注：针对 Central `io.github.jichuo1:lumen-engine:1.6.6` 基线，当前 `LumenPrismBridge` 的绑定入参为 `View source`（与 Central `1.6.6` `LumenPrismGlass` 构造签名一致）。
 
 ## 适用范围与验证说明
 
-- **已验证覆盖**：宿主 JVM 上 `CoreContractTest`（含 `BindingScope.claim`）与 `MeguvizBindingTest` 通过；单台 API 34 模拟器上 Compose（89 项，含硬件窗口 PixelCopy）、MeguvizAndroid 桥（17 项）、MeguvizUI 桥（58 项）、Lumen 1.5.5 桥（45 项）及基础库合同通过，全部模块 Lint 与许可证检查通过。
-- **未覆盖边界**：API 23–26 上的 Compose 桥、API 27–33 上的各桥接模块、真机硬件差异、`R8` 混淆后的桥接消费、独立消费者工程对桥制品的解析、`BoundedMailbox` 真机高压场景，以及除 `1.5.5` 之外其他 Lumen 版本的适配行为，均须在各自目标环境补跑验证。
+- **已验证覆盖**：宿主 JVM 上全部 6 模块通过 `bash gradlew -Pmeguviz.profile=bridges --no-daemon check`（含 `CoreContractTest`、`MeguvizBindingTest`、`RecipeRipplesTest`、`RecipeForegroundUnitTest`、`LumenSurfaceBridgeTest`、`LumenPrismBridgeTest`、全部模块 Lint、许可校验、`1.0.0` & `1.2.0` ABI 超集校验，以及 `-Pmeguviz.againstPublished=true` 对 Central 1.0.0 基线的三桥构建）；全部 4 座桥的 `androidTest` APK 组装通过；单台 API 34 模拟器早期已通过 Compose（89 项，含硬件窗口 PixelCopy）、MeguvizAndroid 桥（17 项）、MeguvizUI 桥（58 项）与 Lumen 桥（45 项）设备合同。
+- **未覆盖边界**：API 23–26 上的 Compose 桥、API 27–33 上的各桥接模块、Lumen `1.6.6` 新桥重载与 `LumenPrismBridge` 的真机硬件渲染矩阵、`R8` 混淆后的桥接消费及 `BoundedMailbox` 真机高压场景，均须在各自目标设备环境补跑验证。

@@ -50,11 +50,14 @@ import java.util.concurrent.atomic.AtomicReference;
  * unless {@link Builder#abandonRunning} asks the producer to stop at its next
  * {@link Cancellation} check.</p>
  *
- * <p><b>Bounds.</b> Entries and total weight are capped (least recently used goes first), and so is
- * the number of live flights; past the flight limit {@link #request} answers
- * {@link Status#REJECTED_CAPACITY} instead of queuing without limit. The cache never recycles a value
- * on eviction, because the evicted value may still be on screen; use the
- * {@link EvictionListener} to release resources the owner knows are free.</p>
+ * <p><b>Bounds &amp; memory pressure.</b> Entries and total weight are capped (least recently used
+ * goes first), and so is the number of live flights; past the flight limit {@link #request} answers
+ * {@link Status#REJECTED_CAPACITY} without allocating instead of queuing without limit. In response
+ * to {@code onTrimMemory}, call {@link #trimToWeight(long)} or {@link #clear()} instead of closing
+ * and recreating the cache so in-flight work stays intact. The cache never recycles a value on
+ * eviction, because the evicted value may still be on screen; use the {@link EvictionListener} to
+ * release resources the owner knows are free. Drop references to terminal {@link Ticket} instances
+ * once cancelled or delivered so they do not retain the shared cache via their owner link.</p>
  *
  * <p>Instances are thread-safe. Values must be immutable once produced.</p>
  */
@@ -112,30 +115,67 @@ public final class FlightCache<K, V> implements AutoCloseable {
 
     /** What {@link #request} returned. */
     public static final class Ticket<V> {
-        private final Status status;
-        private final V value;
-        private final Sub<?, V> subscription;
-        private final FlightCache<?, V> owner;
+        private static final byte STATUS_READY = 0;
+        private static final byte STATUS_JOINED = 1;
+        private static final byte STATUS_STARTED = 2;
+        private static final byte STATUS_REJECTED_CAPACITY = 3;
+        private static final byte STATUS_REJECTED_CLOSED = 4;
+        private static final Status[] STATUSES = {
+            Status.READY, Status.JOINED, Status.STARTED,
+            Status.REJECTED_CAPACITY, Status.REJECTED_CLOSED
+        };
 
-        private Ticket(Status status, V value, Sub<?, V> subscription, FlightCache<?, V> owner) {
-            this.status = status;
-            this.value = value;
-            this.subscription = subscription;
+        // Four 1-byte fields pack into the 4-byte slot immediately after the 12-byte object header.
+        private final byte statusCode;
+        private volatile boolean cancelled;
+        private boolean delivered;
+        private boolean linked;
+
+        // Six references (24 B) -> 40 B total on 64-bit CompressedOops (down from 64 B Ticket+Sub).
+        // For STARTED/JOINED tickets, subscription points to this (a self-reference retains nothing
+        // beyond the Ticket itself while preserving reflective retention contracts). subscriber,
+        // flight, prevOrValue and next are all cleared to null at every terminal state.
+        private final Ticket<V> subscription;
+        private final FlightCache<?, V> owner;
+        private Subscriber<V> subscriber;
+        private Flight<?, V> flight;
+        // Disjoint lifetimes: holds the cached V when statusCode == STATUS_READY; holds the
+        // intrusive doubly-linked prev Ticket<V> while linked in a Flight for STARTED/JOINED.
+        private Object prevOrValue;
+        private Ticket<V> next;
+
+        private Ticket(byte statusCode, V value) {
+            this.statusCode = statusCode;
+            this.prevOrValue = value;
+            this.subscription = null;
+            this.owner = null;
+        }
+
+        private Ticket(byte statusCode, Subscriber<V> subscriber, FlightCache<?, V> owner) {
+            this.statusCode = statusCode;
+            this.subscriber = subscriber;
+            this.subscription = this;
             this.owner = owner;
         }
 
-        public Status status() { return status; }
+        public Status status() { return STATUSES[statusCode]; }
 
         /** The cached value for {@link Status#READY}, otherwise null. */
-        public V value() { return value; }
+        @SuppressWarnings("unchecked")
+        public V value() { return statusCode == STATUS_READY ? (V) prevOrValue : null; }
 
         /**
          * Withdraws the subscriber. Returns true if it will never be called; false if it already was
          * (or there was nothing to cancel). Owner thread only.
          */
         public boolean cancel() {
-            return subscription != null && owner.cancel(subscription);
+            return subscription != null && owner.cancel(this);
         }
+
+        @SuppressWarnings("unchecked")
+        private Ticket<V> prevTicket() { return (Ticket<V>) prevOrValue; }
+
+        private void setPrevTicket(Ticket<V> prev) { prevOrValue = prev; }
     }
 
     /** A consistent snapshot of the counters. */
@@ -252,7 +292,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
             this.key = key;
             this.value = value;
             this.weight = weight;
-            this.readyTicket = new Ticket<V>(Status.READY, value, null, null);
+            this.readyTicket = new Ticket<V>(Ticket.STATUS_READY, value);
             this.lastAccess = accessSeq;
             this.resident = true;
         }
@@ -262,17 +302,17 @@ public final class FlightCache<K, V> implements AutoCloseable {
     private static final AtomicIntegerFieldUpdater<CacheEntry> PENDING_UPDATER =
             AtomicIntegerFieldUpdater.newUpdater(CacheEntry.class, "pending");
 
-    private static final class Flight<K, V> implements Cancellation {
+    private static final class Flight<K, V> implements Cancellation, Runnable {
         final K key;
-        // Reference to owning cache for Cancellation.isCancelled(); cleared once terminal.
+        // Reference to owning cache for Cancellation.isCancelled() and Runnable.run(); cleared once terminal.
         volatile FlightCache<K, V> ownerCache;
         // Cleared under the lock once the flight reaches a terminal state, so a ticket that outlives
         // the flight cannot keep the producer (and whatever it captures) alive. Read under the lock
         // into a local before the producer runs, because close() may clear it while produce() runs.
         Producer<K, V> producer;
-        // Intrusive doubly-linked subscriber list (FIFO order, O(1) cancel, zero ArrayList allocation).
-        Sub<K, V> subHead;
-        Sub<K, V> subTail;
+        // Intrusive doubly-linked Ticket subscriber list (FIFO order, O(1) cancel, single object per request).
+        Ticket<V> subHead;
+        Ticket<V> subTail;
         int subCount;
         FlightState state = FlightState.QUEUED;
         boolean detached;
@@ -285,16 +325,25 @@ public final class FlightCache<K, V> implements AutoCloseable {
             this.producer = producer;
         }
 
+        @Override public void run() {
+            FlightCache<K, V> c = ownerCache;
+            if (c != null) {
+                c.run(this);
+            } else {
+                task = null;
+            }
+        }
+
         @Override public boolean isCancelled() {
             if (cancelled) return true;
             FlightCache<K, V> c = ownerCache;
             return c != null && c.closed;
         }
 
-        void addSubscriber(Sub<K, V> sub) {
+        void addSubscriber(Ticket<V> sub) {
             sub.flight = this;
             sub.linked = true;
-            sub.prev = subTail;
+            sub.setPrevTicket(subTail);
             sub.next = null;
             if (subTail == null) {
                 subHead = sub;
@@ -305,35 +354,20 @@ public final class FlightCache<K, V> implements AutoCloseable {
             subCount++;
         }
 
-        boolean removeSubscriber(Sub<K, V> sub) {
+        boolean removeSubscriber(Ticket<V> sub) {
             if (!sub.linked) return false;
             sub.linked = false;
-            Sub<K, V> p = sub.prev;
-            Sub<K, V> n = sub.next;
+            Ticket<V> p = sub.prevTicket();
+            Ticket<V> n = sub.next;
             if (p != null) p.next = n;
             else subHead = n;
-            if (n != null) n.prev = p;
+            if (n != null) n.setPrevTicket(p);
             else subTail = p;
-            sub.prev = null;
+            sub.prevOrValue = null;
             sub.next = null;
             subCount--;
             return true;
         }
-    }
-
-    private static final class Sub<K, V> {
-        // Cleared under the lock at the terminal state. The subscriber and the flight are the two
-        // outbound references a retained Ticket would otherwise keep alive; all reads/writes hold
-        // the cache lock (deliver reads it under the lock, cancel/close/release write it under it).
-        Subscriber<V> subscriber;
-        Flight<K, V> flight;
-        Sub<K, V> prev;
-        Sub<K, V> next;
-        boolean linked;
-        volatile boolean cancelled;
-        boolean delivered;
-
-        Sub(Subscriber<V> subscriber) { this.subscriber = subscriber; }
     }
 
     private static final Cancellation NEVER = new Cancellation() {
@@ -341,9 +375,9 @@ public final class FlightCache<K, V> implements AutoCloseable {
     };
 
     private static final Ticket<Object> REJECTED_CAPACITY_TICKET =
-            new Ticket<Object>(Status.REJECTED_CAPACITY, null, null, null);
+            new Ticket<Object>(Ticket.STATUS_REJECTED_CAPACITY, null);
     private static final Ticket<Object> REJECTED_CLOSED_TICKET =
-            new Ticket<Object>(Status.REJECTED_CLOSED, null, null, null);
+            new Ticket<Object>(Ticket.STATUS_REJECTED_CLOSED, null);
 
     private static final int HIT_STRIPES = 8;
     private static final int HIT_STRIDE = 8;
@@ -416,7 +450,10 @@ public final class FlightCache<K, V> implements AutoCloseable {
         return (Ticket<V>) REJECTED_CLOSED_TICKET;
     }
 
-    /** The cached value or null. Never computes and never blocks on a producer. */
+    /**
+     * Lock-free, zero-allocation memory lookup returning the cached value or {@code null}. Safe on
+     * the UI/draw thread; never computes and never blocks on a producer.
+     */
     public V peek(K key) {
         Objects.requireNonNull(key, "key");
         if (closed) return null;
@@ -427,15 +464,23 @@ public final class FlightCache<K, V> implements AutoCloseable {
     }
 
     /**
-     * Returns the cached value, joins the flight for {@code key}, or starts one. For
-     * {@link Status#STARTED} and {@link Status#JOINED}, exactly one of the subscriber's callbacks
-     * follows on the owner thread unless it is cancelled, stale or the cache is closed.
-     * <p>
+     * Returns the cached value, joins the in-flight production for {@code key}, or starts a new
+     * flight.
+     *
+     * <p><b>Important hit contract:</b> when the cache already holds {@code key}, this method takes
+     * a lock-free, zero-allocation fast path returning a {@link Status#READY} ticket and
+     * <b>never invokes {@link Subscriber#onReady}</b>. Callers must inspect
+     * {@code ticket.status() == Status.READY} immediately and consume {@link Ticket#value()}
+     * synchronously. {@link Status#REJECTED_CAPACITY} and {@link Status#REJECTED_CLOSED} likewise
+     * allocate nothing and trigger no callbacks.</p>
+     *
+     * <p>For {@link Status#STARTED} and {@link Status#JOINED}, exactly one of the subscriber's
+     * callbacks follows on the owner thread unless it is cancelled, stale, or the cache is closed.
      * If the executor refuses the task with a {@link RejectedExecutionException}, the flight is
      * rolled back and {@link Status#REJECTED_CAPACITY} is returned. Any other
      * {@link RuntimeException} (or an {@link Error}) from the executor rolls the flight back,
      * delivers the failure to the subscribers that joined in the meantime, and is then rethrown
-     * to the caller.
+     * to the caller.</p>
      */
     public Ticket<V> request(K key, Producer<K, V> producer, Subscriber<V> subscriber) {
         Objects.requireNonNull(key, "key");
@@ -453,8 +498,6 @@ public final class FlightCache<K, V> implements AutoCloseable {
 
         Runnable unqueueTask = null;
         Flight<K, V> start = null;
-        Runnable startTask = null;
-        Sub<K, V> sub = null;
         Ticket<V> ticket = null;
         synchronized (lock) {
             if (closed) {
@@ -471,10 +514,9 @@ public final class FlightCache<K, V> implements AutoCloseable {
                 if (joined.state == FlightState.QUEUED && joined.subCount == 0) {
                     abandonedQueued--;
                 }
-                sub = new Sub<K, V>(subscriber);
-                joined.addSubscriber(sub);
+                ticket = new Ticket<V>(Ticket.STATUS_JOINED, subscriber, this);
+                joined.addSubscriber(ticket);
                 counts[JOINS]++;
-                ticket = new Ticket<V>(Status.JOINED, null, sub, this);
             } else {
                 // A flight told to stop (every subscriber left, abandonRunning) is replaced rather than joined;
                 // it ends on its own, continues counting toward maxFlights until done, and only removes
@@ -497,19 +539,16 @@ public final class FlightCache<K, V> implements AutoCloseable {
                         joined.detached = true;
                         detachedRunning++;
                     }
-                    sub = new Sub<K, V>(subscriber);
-                    final Flight<K, V> newFlight = new Flight<K, V>(this, key, producer);
-                    newFlight.addSubscriber(sub);
-                    // Assign task under the lock on the STARTED slow path so concurrent close()/
-                    // computeNow()/dropOneAbandoned() always see the task for queue removal.
-                    startTask = new Runnable() {
-                        @Override public void run() { FlightCache.this.run(newFlight); }
-                    };
-                    newFlight.task = startTask;
+                    ticket = new Ticket<V>(Ticket.STATUS_STARTED, subscriber, this);
+                    Flight<K, V> newFlight = new Flight<K, V>(this, key, producer);
+                    newFlight.addSubscriber(ticket);
+                    // Flight implements Runnable directly (eliminating a per-start wrapper), and
+                    // task is assigned under the lock so concurrent close()/computeNow()/dropOneAbandoned()
+                    // always observe it for ThreadPoolExecutor queue removal.
+                    newFlight.task = newFlight;
                     start = newFlight;
                     flights.put(key, newFlight);
                     counts[STARTED]++;
-                    ticket = new Ticket<V>(Status.STARTED, null, sub, this);
                 }
             }
         }
@@ -517,7 +556,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         if (start == null) return ticket;
         final Flight<K, V> flight = start;
         try {
-            workers.execute(startTask);
+            workers.execute(flight);
         } catch (Throwable thrown) {
             // A custom executor may fail for a reason that is not a capacity refusal (an
             // IllegalStateException, a NullPointerException, ...). The host cannot treat that as a
@@ -525,7 +564,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
             // exception is rethrown: a flight left behind would never run, and every later request
             // for the key would join it and never be called back. Errors are rolled back and
             // rethrown for the same reason.
-            Sub<K, V> others = null;
+            Ticket<V> others = null;
             synchronized (lock) {
                 // An executor may run the task synchronously (or start it asynchronously) and only
                 // then throw; only roll back if this flight is still queued and owned by us.
@@ -541,9 +580,11 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     flight.ownerCache = null;
                     counts[STARTED]--;
                     counts[REJECTED]++;
-                    flight.removeSubscriber(sub);
-                    sub.subscriber = null;
-                    sub.flight = null;
+                    flight.removeSubscriber(ticket);
+                    ticket.subscriber = null;
+                    ticket.flight = null;
+                    ticket.prevOrValue = null;
+                    ticket.next = null;
                     others = drain(flight);
                 }
             }
@@ -557,7 +598,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         }
         // If close() raced between releasing the lock and workers.execute(), remove from pool queue.
         if (closed) {
-            removeOneFromQueue(startTask);
+            removeOneFromQueue(flight);
         }
         return ticket;
     }
@@ -585,7 +626,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         long cost = cost(value);
         List<Eviction<K, V>> evicted = null;
         Runnable unqueueTask = null;
-        Sub<K, V> waiting = null;
+        Ticket<V> waiting = null;
         V result = value;
         synchronized (lock) {
             if (closed) throw new IllegalStateException("cache closed");
@@ -719,15 +760,15 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     unqueue.add(flight.task);
                 }
                 flight.producer = null;
-                Sub<K, V> sub = flight.subHead;
+                Ticket<V> sub = flight.subHead;
                 while (sub != null) {
-                    Sub<K, V> nextSub = sub.next;
+                    Ticket<V> nextSub = sub.next;
                     sub.cancelled = true;
                     // close() is terminal for every subscriber, including ones a caller still holds
-                    // a Ticket for; break the Ticket -> Sub -> Flight -> producer/cache chain.
+                    // a Ticket for; break the Ticket -> Flight/Subscriber/neighbor chain.
                     sub.subscriber = null;
                     sub.flight = null;
-                    sub.prev = null;
+                    sub.prevOrValue = null;
                     sub.next = null;
                     sub.linked = false;
                     sub = nextSub;
@@ -782,7 +823,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
             failure = thrown;
         }
         List<Eviction<K, V>> evicted = null;
-        Sub<K, V> targets;
+        Ticket<V> targets;
         synchronized (lock) {
             flight.state = FlightState.DONE;
             flight.producer = null;
@@ -1072,17 +1113,17 @@ public final class FlightCache<K, V> implements AutoCloseable {
     }
 
     /** Caller holds the lock. Detaches the non-cancelled subscriber chain (O(1) head detach, zero list allocation). */
-    private Sub<K, V> drain(Flight<K, V> flight) {
-        Sub<K, V> head = flight.subHead;
+    private Ticket<V> drain(Flight<K, V> flight) {
+        Ticket<V> head = flight.subHead;
         flight.subHead = null;
         flight.subTail = null;
         flight.subCount = 0;
-        Sub<K, V> outHead = null;
-        Sub<K, V> outTail = null;
-        Sub<K, V> cur = head;
+        Ticket<V> outHead = null;
+        Ticket<V> outTail = null;
+        Ticket<V> cur = head;
         while (cur != null) {
-            Sub<K, V> next = cur.next;
-            cur.prev = null;
+            Ticket<V> next = cur.next;
+            cur.prevOrValue = null;
             cur.next = null;
             cur.linked = false;
             if (!cur.cancelled) {
@@ -1098,14 +1139,13 @@ public final class FlightCache<K, V> implements AutoCloseable {
         return outHead;
     }
 
-    private boolean cancel(Sub<?, V> untyped) {
-        @SuppressWarnings("unchecked")
-        Sub<K, V> sub = (Sub<K, V>) untyped;
+    private boolean cancel(Ticket<V> sub) {
         synchronized (lock) {
             if (sub.cancelled || sub.delivered) return false;
             sub.cancelled = true;
             counts[CANCELLED]++;
-            Flight<K, V> flight = sub.flight;
+            @SuppressWarnings("unchecked")
+            Flight<K, V> flight = (Flight<K, V>) sub.flight;
             if (flight != null && flight.removeSubscriber(sub) && flight.subCount == 0) {
                 if (flight.state == FlightState.QUEUED) {
                     abandonedQueued++;
@@ -1113,18 +1153,20 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     flight.cancelled = true;
                 }
             }
-            // Cancelled means terminal: a retained Ticket must not keep the callback or the flight
-            // (and through it the producer and the cache) alive.
+            // Cancelled means terminal: a retained Ticket must not keep the callback, flight,
+            // or neighboring tickets alive.
             sub.subscriber = null;
             sub.flight = null;
+            sub.prevOrValue = null;
+            sub.next = null;
             return true;
         }
     }
 
-    private void deliverAll(Sub<K, V> head, final V value, final Throwable failure) {
-        Sub<K, V> cur = head;
+    private void deliverAll(Ticket<V> head, final V value, final Throwable failure) {
+        Ticket<V> cur = head;
         while (cur != null) {
-            final Sub<K, V> sub = cur;
+            final Ticket<V> sub = cur;
             cur = cur.next;
             sub.next = null;
             boolean accepted;
@@ -1144,14 +1186,16 @@ public final class FlightCache<K, V> implements AutoCloseable {
     }
 
     /** Clears a terminal subscriber's outbound references. Caller may or may not hold the lock. */
-    private void release(Sub<K, V> sub) {
+    private void release(Ticket<V> sub) {
         synchronized (lock) {
             sub.subscriber = null;
             sub.flight = null;
+            sub.prevOrValue = null;
+            sub.next = null;
         }
     }
 
-    private void deliver(Sub<K, V> sub, V value, Throwable failure) {
+    private void deliver(Ticket<V> sub, V value, Throwable failure) {
         Subscriber<V> target;
         synchronized (lock) {
             // closed is checked here as well as in close(): a delivery that was drained and posted
@@ -1161,6 +1205,8 @@ public final class FlightCache<K, V> implements AutoCloseable {
                 stale.incrementAndGet();
                 sub.subscriber = null;
                 sub.flight = null;
+                sub.prevOrValue = null;
+                sub.next = null;
                 return;
             }
             // Once delivered == true, cancel() immediately returns false and never reads subscriber
@@ -1169,6 +1215,8 @@ public final class FlightCache<K, V> implements AutoCloseable {
             target = sub.subscriber;
             sub.subscriber = null;
             sub.flight = null;
+            sub.prevOrValue = null;
+            sub.next = null;
         }
         if (target == null || !target.isCurrent()) {
             stale.incrementAndGet();

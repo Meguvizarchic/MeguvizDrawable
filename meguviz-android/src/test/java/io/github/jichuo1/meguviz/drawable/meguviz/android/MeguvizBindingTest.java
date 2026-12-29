@@ -29,6 +29,7 @@ import io.github.jichuo1.meguviz.drawable.binding.SlotBinding;
 import io.github.jichuo1.meguviz.drawable.meguviz.android.MeguvizBinding.UpdateResult;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -662,5 +663,123 @@ public final class MeguvizBindingTest {
         dispatcher.drain();
         driver.frame();
         assertEquals("pending post is released after binding close", 1, pending.released);
+    }
+
+    @Test public void concurrentPostDrainSupersedeAndClosePoolRemainsExactAndDropsSlots() throws Exception {
+        activate();
+        final java.util.concurrent.atomic.AtomicInteger committed = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger released = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicInteger totalPosted = new java.util.concurrent.atomic.AtomicInteger();
+        final BindingScope.Installer<Res> countingAccept = new BindingScope.Installer<Res>() {
+            @Override public boolean install(Res result) {
+                committed.incrementAndGet();
+                return true;
+            }
+        };
+        final SlotBinding.Releaser<Res> countingRelease = new SlotBinding.Releaser<Res>() {
+            @Override public void release(Res value) {
+                synchronized (value) {
+                    value.released++;
+                }
+                released.incrementAndGet();
+            }
+        };
+        final String[] keys = { "a", "b", "c" };
+        final int rounds = 60;
+        final int perRound = 4;
+        final List<Res> all = Collections.synchronizedList(new ArrayList<Res>());
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            for (int r = 0; r < rounds; r++) {
+                final java.util.concurrent.CountDownLatch go = new java.util.concurrent.CountDownLatch(1);
+                final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(perRound);
+                final MeguvizBinding.Request[] reqs = new MeguvizBinding.Request[perRound];
+                for (int i = 0; i < perRound; i++) {
+                    reqs[i] = binding.begin(keys[(r + i) % keys.length]);
+                }
+                for (int i = 0; i < perRound; i++) {
+                    final MeguvizBinding.Request req = reqs[i];
+                    final Res item = new Res("r" + r + "-" + i, log);
+                    all.add(item);
+                    totalPosted.incrementAndGet();
+                    pool.execute(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                go.await();
+                                binding.post(req, item, countingAccept, countingRelease, null);
+                            } catch (InterruptedException ignored) {
+                            } finally {
+                                done.countDown();
+                            }
+                        }
+                    });
+                }
+                go.countDown();
+                assertTrue(done.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                // Interleave drains every second round to exercise both superseding and execution.
+                if ((r & 1) == 1) {
+                    dispatcher.drain();
+                    driver.frame();
+                }
+            }
+        } finally {
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS));
+        }
+        dispatcher.drain();
+        driver.frame();
+        assertEquals("every posted result is either committed or released exactly once",
+                totalPosted.get(), committed.get() + released.get());
+        for (int i = 0; i < all.size(); i++) {
+            assertTrue("no double-release for item " + i, all.get(i).released <= 1);
+        }
+
+        // Closing drops both pooled work slots so closed bindings retain no work nodes.
+        binding.close();
+        java.lang.reflect.Field slot0 = MeguvizBinding.class.getDeclaredField("workSlot0");
+        java.lang.reflect.Field slot1 = MeguvizBinding.class.getDeclaredField("workSlot1");
+        slot0.setAccessible(true);
+        slot1.setAccessible(true);
+        assertNull("workSlot0 cleared on close", slot0.get(binding));
+        assertNull("workSlot1 cleared on close", slot1.get(binding));
+    }
+
+    @Test public void throwingReleaserDoesNotCorruptPooledWorkOnRejectedPost() {
+        activate();
+        // Saturate state capacity=4 with 4 distinct keys, then cause REJECTED_CAPACITY on key 5.
+        for (int i = 0; i < 4; i++) {
+            MeguvizBinding.Request req = binding.begin("k" + i);
+            assertTrue(binding.post(req, res("v" + i), ACCEPT, RELEASE, null).accepted());
+        }
+        MeguvizBinding.Request rejectedReq = binding.begin("k4");
+        try {
+            binding.post(rejectedReq, res("boom"), ACCEPT, new SlotBinding.Releaser<Res>() {
+                @Override public void release(Res value) { throw new IllegalStateException("releaser-boom"); }
+            }, null);
+            fail("throwing releaser on rejected post must propagate");
+        } catch (IllegalStateException expected) {
+            assertEquals("releaser-boom", expected.getMessage());
+        }
+        // Drain pending slots and verify subsequent posts still commit cleanly.
+        dispatcher.drain();
+        driver.frame();
+        MeguvizBinding.Request after = binding.begin("k0");
+        Res ok = res("ok");
+        assertTrue(binding.post(after, ok, ACCEPT, RELEASE, null).accepted());
+        dispatcher.drain();
+        driver.frame();
+        assertEquals(0, ok.released);
+    }
+
+    @Test public void combineFailureGuardsSelfSuppressionAndPromotesFatalOverNonFatalError() {
+        RuntimeException same = new IllegalStateException("same");
+        assertSame(same, MeguvizBinding.combineFailure(same, same));
+
+        AssertionError nonFatal = new AssertionError("assertion");
+        LinkageError fatal = new LinkageError("fatal");
+        Throwable combined = MeguvizBinding.combineFailure(nonFatal, fatal);
+        assertSame("fatal Error must be promoted over non-fatal Error", fatal, combined);
+        assertEquals(1, combined.getSuppressed().length);
+        assertSame(nonFatal, combined.getSuppressed()[0]);
     }
 }

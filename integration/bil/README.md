@@ -1,4 +1,6 @@
-# BIL 旧依赖退出候选
+# BIL 旧依赖退出候选（历史归档）
+
+> **历史归档说明**：本文记录 BIL 仓库在 `PR #39` 期间移除旧依赖 `DrawableToolbox 1.0.7` 的隔离补丁与验真过程，该 PR 已合入 BIL `Advanced` 分支；当前 BIL 与普通 Android 接入指南请见仓库根 [README.md](../../README.md) 与 [QUICKSTART.md](../../docs/engineering/QUICKSTART.md)。
 
 `remove-drawabletoolbox-74d78e.patch` 基于 BIL 提交
 `74d78e19095baa006b1315001190241952f1b84a`。该提交的生产源码已不含

@@ -8,7 +8,15 @@
 
 package io.github.jichuo1.meguviz.drawable.model;
 
-/** An unresolved length. A bounds fraction explicitly names its reference axis. */
+/**
+ * An immutable, unresolved length in {@link Unit#PX}, {@link Unit#DP}, or
+ * {@link Unit#BOUNDS_FRACTION}.
+ *
+ * <p>Rejects {@code NaN} and infinities, canonicalizes {@code -0.0f} to {@code +0.0f}, and produces
+ * deterministic cross-process {@link #hashCode()} values. {@link Unit#DP} is resolved against the
+ * drawable's fixed density; {@link Unit#BOUNDS_FRACTION} resolves against its explicit
+ * {@link Axis}.</p>
+ */
 public final class Length {
     public enum Unit { PX, DP, BOUNDS_FRACTION }
     public enum Axis { WIDTH, HEIGHT }
@@ -26,9 +34,16 @@ public final class Length {
         this.axis = axis;
     }
 
+    /** Finite pixel length. @throws IllegalArgumentException if {@code value} is NaN or infinite */
     public static Length px(float value) { return new Length(Unit.PX, value, null); }
+    /** Finite density-independent pixel length. @throws IllegalArgumentException if {@code value} is NaN or infinite */
     public static Length dp(float value) { return new Length(Unit.DP, value, null); }
-    /** A ratio in the inclusive interval [0, 1]. */
+    /**
+     * A bounds-relative ratio in the inclusive interval {@code [0, 1]} along {@code axis}.
+     *
+     * @throws NullPointerException if {@code axis} is null
+     * @throws IllegalArgumentException if {@code value} is non-finite or outside {@code [0, 1]}
+     */
     public static Length boundsFraction(float value, Axis axis) {
         if (axis == null) throw new NullPointerException("axis");
         if (Float.isNaN(value) || Float.isInfinite(value) || value < 0f || value > 1f) {

@@ -8,10 +8,8 @@
 
 package io.github.jichuo1.meguviz.drawable.binding;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -41,6 +39,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * is released and never reaches the host. Requests are latest-wins per key: a
  * newer {@link #begin} for the same key, or a successful commit of the same
  * request, makes older stamps stale.</p>
+ *
+ * <p><b>Budgets &amp; safety:</b> keys must have length {@code [1, 64]}. A scope
+ * allows at most 32 combined active {@link #slot} / {@link #claim} property
+ * reservations and at most 64 distinct {@link #begin} request keys. Operations
+ * are non-reentrant on the owner thread, and {@link #close()} promotes fatal
+ * {@link Error}s above non-fatal exceptions while attaching others as
+ * suppressed.</p>
  */
 public final class BindingScope implements AutoCloseable {
     public enum State { CREATED, BOUND, SUSPENDED, CLOSED }
@@ -104,6 +109,7 @@ public final class BindingScope implements AutoCloseable {
     private ResourceNode resourceTail;
     private State state = State.CREATED;
     private BindingEnvironment environment;
+    private RequestStamp.EpochSnapshot currentSnapshot;
     private long bindingEpoch;
     private long nextRequestId = 1;
     private boolean busy;
@@ -142,6 +148,8 @@ public final class BindingScope implements AutoCloseable {
             environment = initial;
             environmentVersion = 1;
             bindingEpoch = 1;
+            currentSnapshot = new RequestStamp.EpochSnapshot(
+                    scopeId, ownerEpoch, bindingEpoch, environmentVersion, environment);
             state = State.BOUND;
         } finally {
             busy = false;
@@ -158,6 +166,7 @@ public final class BindingScope implements AutoCloseable {
             if (state != State.BOUND) return false;
             state = State.SUSPENDED;
             bindingEpoch++;
+            currentSnapshot = null;
             return true;
         } finally {
             busy = false;
@@ -175,6 +184,8 @@ public final class BindingScope implements AutoCloseable {
             if (state != State.SUSPENDED) return false;
             environment = current;
             environmentVersion++;
+            currentSnapshot = new RequestStamp.EpochSnapshot(
+                    scopeId, ownerEpoch, bindingEpoch, environmentVersion, environment);
             state = State.BOUND;
             return true;
         } finally {
@@ -196,6 +207,8 @@ public final class BindingScope implements AutoCloseable {
             if (current.equals(environment)) return false;
             environment = current;
             environmentVersion++;
+            currentSnapshot = new RequestStamp.EpochSnapshot(
+                    scopeId, ownerEpoch, bindingEpoch, environmentVersion, environment);
             return true;
         } finally {
             busy = false;
@@ -366,7 +379,7 @@ public final class BindingScope implements AutoCloseable {
             long id = nextRequestId++;
             entry.latest = id;
             entry.consumed = false;
-            return new RequestStamp(scopeId, key, id, ownerEpoch, bindingEpoch, environmentVersion, environment);
+            return new RequestStamp(currentSnapshot, key, id);
         } finally {
             busy = false;
         }
@@ -392,21 +405,19 @@ public final class BindingScope implements AutoCloseable {
         Throwable failure = null;
         try {
             KeyState entry = null;
-            if (stamp.scopeId() != scopeId) {
+            RequestStamp.EpochSnapshot active = currentSnapshot;
+            if (active != null && stamp.snapshot() == active) {
+                entry = requests == null ? null : requests.get(stamp.key());
+                outcome = (entry == null || entry.consumed || entry.latest != stamp.requestId())
+                        ? CommitOutcome.STALE : CommitOutcome.COMMITTED;
+            } else if (stamp.scopeId() != scopeId) {
                 outcome = CommitOutcome.FOREIGN;
             } else if (state == State.CLOSED) {
                 outcome = CommitOutcome.CLOSED;
             } else if (state != State.BOUND) {
                 outcome = CommitOutcome.NOT_BOUND;
             } else {
-                entry = requests == null ? null : requests.get(stamp.key());
-                if (entry == null || entry.consumed || entry.latest != stamp.requestId()
-                        || stamp.ownerEpoch() != ownerEpoch || stamp.bindingEpoch() != bindingEpoch
-                        || stamp.environmentVersion() != environmentVersion) {
-                    outcome = CommitOutcome.STALE;
-                } else {
-                    outcome = CommitOutcome.COMMITTED;
-                }
+                outcome = CommitOutcome.STALE;
             }
             if (outcome == CommitOutcome.COMMITTED) {
                 entry.consumed = true;
@@ -422,9 +433,9 @@ public final class BindingScope implements AutoCloseable {
             busy = false;
         }
         if (failure != null) {
-            releaseAfterFailure(releaser, result, failure);
-            if (failure instanceof RuntimeException) throw (RuntimeException) failure;
-            throw (Error) failure;
+            Throwable combined = releaseAfterFailure(releaser, result, failure);
+            if (combined instanceof RuntimeException) throw (RuntimeException) combined;
+            throw (Error) combined;
         }
         if (outcome != CommitOutcome.COMMITTED) releaser.release(result);
         return outcome;
@@ -441,6 +452,7 @@ public final class BindingScope implements AutoCloseable {
         try {
             state = State.CLOSED;
             environment = null;
+            currentSnapshot = null;
             if (requests != null) requests.clear();
             ResourceNode cursor = resourceTail;
             resourceHead = null;
@@ -474,13 +486,14 @@ public final class BindingScope implements AutoCloseable {
         }
     }
 
-    private static <R> void releaseAfterFailure(SlotBinding.Releaser<R> releaser, R result, Throwable failure) {
+    private static <R> Throwable releaseAfterFailure(SlotBinding.Releaser<R> releaser, R result, Throwable failure) {
         try {
             releaser.release(result);
+            return failure;
         } catch (RuntimeException secondary) {
-            failure.addSuppressed(secondary);
+            return accumulate(failure, secondary);
         } catch (Error secondary) {
-            failure.addSuppressed(secondary);
+            return accumulate(failure, secondary);
         }
     }
 

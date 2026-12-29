@@ -331,21 +331,31 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
                 Callback host = task.host.get();
                 if (host != null) host.unscheduleDrawable(this, task);
             } catch (RuntimeException failure) {
-                if (first == null) first = failure;
-                else first.addSuppressed(failure);
+                first = accumulateFailure(first, failure);
             } catch (Error failure) {
-                if (first == null) {
-                    first = failure;
-                } else if (!(first instanceof Error)) {
-                    failure.addSuppressed(first);
-                    first = failure;
-                } else {
-                    first.addSuppressed(failure);
-                }
+                first = accumulateFailure(first, failure);
             }
         }
         if (first instanceof Error) throw (Error) first;
         if (first != null) throw (RuntimeException) first;
+    }
+
+    private static boolean isFatal(Throwable error) {
+        return error instanceof VirtualMachineError
+                || error instanceof ThreadDeath
+                || error instanceof LinkageError;
+    }
+
+    private static Throwable accumulateFailure(Throwable first, Throwable next) {
+        if (first == null) return next;
+        if (first == next) return first;
+        if ((!(first instanceof Error) && next instanceof Error)
+                || (!isFatal(first) && isFatal(next))) {
+            next.addSuppressed(first);
+            return next;
+        }
+        first.addSuppressed(next);
+        return first;
     }
 
     private void removePending(Pending task) {

@@ -40,8 +40,11 @@ import kotlin.math.roundToInt
  *   (corner radii and gradient direction included). The recipe itself is direction-agnostic, so
  *   nothing is cached per direction.
  *
- * Sizes are rounded to whole pixels because the backend works on integer bounds. Call [close] when
- * constructing a painter outside [rememberRecipePainter]; composition releases remembered painters.
+ * Sizes are rounded to whole pixels because the backend works on integer bounds; degenerate frames
+ * (zero/non-finite size, stroke wider than or equal to bounds, non-finite DP radii, or collapsed
+ * linear-gradient endpoints at integer bounds) safely skip drawing instead of throwing during a
+ * Compose frame. Call [close] when constructing a painter outside [rememberRecipePainter];
+ * composition releases remembered painters automatically.
  */
 public class RecipePainter(
     public val recipe: DrawingRecipe,
@@ -61,6 +64,7 @@ public class RecipePainter(
     } else {
         0f
     }
+    private val radiiFinite: Boolean = checkRadiiFinite(recipe, density)
     private var redrawTick by mutableIntStateOf(0)
     private var drawing = false
     private var closed = false
@@ -147,13 +151,26 @@ public class RecipePainter(
         return (width.toFloat() - inset) > inset && (height.toFloat() - inset) > inset
     }
 
+    private fun gradientFits(width: Int, height: Int): Boolean {
+        val fill = recipe.fill()
+        if (fill.kind() != io.github.jichuo1.meguviz.drawable.model.FillSpec.Kind.LINEAR_GRADIENT) return true
+        val w = width.toDouble()
+        val h = height.toDouble()
+        val startX = (fill.startX().toDouble() * w).toFloat()
+        val startY = (fill.startY().toDouble() * h).toFloat()
+        val endX = (fill.endX().toDouble() * w).toFloat()
+        val endY = (fill.endY().toDouble() * h).toFloat()
+        return startX.isFinite() && startY.isFinite() && endX.isFinite() && endY.isFinite()
+            && !(startX == endX && startY == endY)
+    }
+
     override fun DrawScope.onDraw() {
         // Reading the tick subscribes this draw to external invalidation.
         @Suppress("UNUSED_VARIABLE") val subscription = redrawTick
-        if (closed || !size.width.isFinite() || !size.height.isFinite()) return
+        if (closed || !radiiFinite || !size.width.isFinite() || !size.height.isFinite()) return
         val width = size.width.roundToInt()
         val height = size.height.roundToInt()
-        if (width <= 0 || height <= 0 || !strokeFits(width, height)) return
+        if (width <= 0 || height <= 0 || !strokeFits(width, height) || !gradientFits(width, height)) return
         val mirror = mirrorInRtl && layoutDirection == LayoutDirection.Rtl
         drawingDuring {
             drawable.setBounds(0, 0, width, height)
@@ -187,4 +204,15 @@ public class RecipePainter(
     override fun onForgotten(): Unit = close()
 
     override fun onAbandoned(): Unit = close()
+}
+
+private fun checkRadiiFinite(recipe: DrawingRecipe, density: Float): Boolean {
+    val shape = recipe.shape()
+    if (shape.kind() != io.github.jichuo1.meguviz.drawable.model.ShapeSpec.Kind.ROUND_RECT) return true
+    val radii = shape.radii()
+    for (i in radii.indices) {
+        val len = radii[i]
+        if (len.unit() == Length.Unit.DP && !(len.value() * density).isFinite()) return false
+    }
+    return true
 }
