@@ -56,6 +56,7 @@ public final class SlotBinding<T> implements AutoCloseable {
     private final Thread owner = Thread.currentThread();
     private final Object ownerToken;
     private final Releaser<T> releaser;
+    private Runnable closeHook;
     private Slot<T> slot;
     private T installed;
     private Object appliedSpec;
@@ -78,6 +79,11 @@ public final class SlotBinding<T> implements AutoCloseable {
         this.slot = slot;
         this.ownerToken = ownerToken;
         this.releaser = releaser;
+    }
+
+    /** Package-private: invoked once by {@link BindingScope} when this binding closes. */
+    void setCloseHook(Runnable closeHook) {
+        this.closeHook = closeHook;
     }
 
     public Object ownerToken() { return ownerToken; }
@@ -291,6 +297,8 @@ public final class SlotBinding<T> implements AutoCloseable {
         checkThread();
         if (state == State.CLOSED) return;
         T toRelease = null;
+        Runnable hook = null;
+        Throwable failure = null;
         enter();
         try {
             Slot<T> previousSlot = slot;
@@ -301,14 +309,39 @@ public final class SlotBinding<T> implements AutoCloseable {
             installed = null;
             appliedSpec = null;
             environmentRevision = 0L;
+            hook = closeHook;
+            closeHook = null;
             if (hadValue && previousSlot.get() == previousValue) {
                 previousSlot.set(null);
                 toRelease = previousValue;
             }
+        } catch (RuntimeException error) {
+            failure = error;
+        } catch (Error error) {
+            failure = error;
         } finally {
             busy = false;
         }
-        if (toRelease != null) release(toRelease);
+        if (toRelease != null) {
+            try {
+                release(toRelease);
+            } catch (RuntimeException error) {
+                failure = BindingScope.accumulate(failure, error);
+            } catch (Error error) {
+                failure = BindingScope.accumulate(failure, error);
+            }
+        }
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (RuntimeException error) {
+                failure = BindingScope.accumulate(failure, error);
+            } catch (Error error) {
+                failure = BindingScope.accumulate(failure, error);
+            }
+        }
+        if (failure instanceof Error) throw (Error) failure;
+        if (failure != null) throw (RuntimeException) failure;
     }
 
     private boolean verifyOwned() {

@@ -12,6 +12,7 @@ android {
     compileSdk = 37
     defaultConfig {
         minSdk = 21
+        consumerProguardFiles("consumer-rules.pro")
         testApplicationId = "io.github.jichuo1.meguviz.drawable.contracttest"
         testInstrumentationRunner = "io.github.jichuo1.meguviz.drawable.android.test.ContractInstrumentation"
     }

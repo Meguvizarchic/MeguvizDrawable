@@ -38,11 +38,15 @@ dependencies {
     } else {
         api(project(":android"))
     }
+    // gradle.properties disables kotlin.stdlib.default.dependency to keep Java modules clean, so
+    // declare kotlin-stdlib explicitly here so the published POM includes it.
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:${libs.versions.kotlin.get()}")
     implementation(platform(libs.compose.bom))
     api(libs.compose.runtime)
     api(libs.compose.ui.graphics)
     implementation(libs.compose.ui)
 
+    testImplementation(libs.junit)
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.foundation)
     androidTestImplementation(libs.androidx.activity)

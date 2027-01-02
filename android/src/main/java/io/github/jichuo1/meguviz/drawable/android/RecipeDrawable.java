@@ -33,6 +33,8 @@ import io.github.jichuo1.meguviz.drawable.model.FillSpec;
 import io.github.jichuo1.meguviz.drawable.model.LayoutMetrics;
 import io.github.jichuo1.meguviz.drawable.model.Length;
 import io.github.jichuo1.meguviz.drawable.model.ShapeSpec;
+import io.github.jichuo1.meguviz.drawable.model.StateColorList;
+import io.github.jichuo1.meguviz.drawable.model.StateSpec;
 import io.github.jichuo1.meguviz.drawable.model.StrokeSpec;
 
 import java.util.Arrays;
@@ -50,8 +52,10 @@ import java.util.Arrays;
  * <p><b>Fast paths:</b> uniform rounded rectangles ({@link ShapeSpec#roundRect(Length)} or eight
  * equal components) draw directly with {@link Canvas#drawRoundRect} without allocating a
  * {@code float[8]} or {@link Path}; recipes without a stroke skip creating a stroke {@link Paint};
- * stateful fills lazily acquire a shared compiled matcher from {@link StateMatcherCache#shared()}
- * on the first state change; {@link #draw(Canvas)} itself allocates nothing.</p>
+ * stateful fills with more than one rule lazily acquire a shared compiled table from
+ * {@link StateMatcherCache#shared()} on the first state change (and if ineligible with at most 64
+ * distinct IDs, promote a {@code ConstantState}-shared bitmask {@link StateMatcher.PreparedMatcher}
+ * starting on the second state change); {@link #draw(Canvas)} itself allocates nothing.</p>
  *
  * <p><b>Limits &amp; outline:</b> non-zero optical insets in {@link LayoutMetrics} are rejected at
  * construction, and strokes wider than or equal to the bounds throw in {@link #onBoundsChange}.
@@ -60,6 +64,11 @@ import java.util.Arrays;
  * {@code clipToOutline}/elevation outlines.</p>
  */
 public final class RecipeDrawable extends Drawable {
+    private static final int MAX_BITMASK_IDS = 64;
+    private static final byte MATCHER_UNRESOLVED = 0;
+    private static final byte MATCHER_RESOLVED = 1;
+    private static final byte MATCHER_DIRECT_ONLY = 2;
+
     private final DrawingRecipe recipe;
     private final float density;
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -95,9 +104,11 @@ public final class RecipeDrawable extends Drawable {
     private float gradEndX;
     private float gradEndY;
     private boolean hasGradientShader;
-    /** Owner-thread memo of the compiled state table; null means "not resolved yet" or "use direct". */
+    /** Owner-thread memo of the compiled state matcher; null means "not resolved yet" or "use direct". */
     private StateMatcher.PreparedMatcher stateMatcher;
     private boolean stateMatcherResolved;
+    private boolean stateMatcherDeferred;
+    private MatcherCell sharedMatcher;
 
     /**
      * Creates a drawable for {@code recipe} at a fixed display {@code density}. Construct a new
@@ -110,10 +121,11 @@ public final class RecipeDrawable extends Drawable {
      * @throws IllegalArgumentException if {@code density} is non-finite/non-positive or optical insets are non-zero
      */
     public RecipeDrawable(DrawingRecipe recipe, float density) {
-        this(recipe, density, 255, PorterDuff.Mode.SRC_IN, 0);
+        this(recipe, density, 255, PorterDuff.Mode.SRC_IN, 0, null);
     }
 
-    private RecipeDrawable(DrawingRecipe recipe, float density, int alpha, PorterDuff.Mode tintMode, int configurations) {
+    private RecipeDrawable(DrawingRecipe recipe, float density, int alpha, PorterDuff.Mode tintMode,
+            int configurations, MatcherCell sharedMatcher) {
         if (recipe == null) throw new NullPointerException("recipe");
         if (Float.isNaN(density) || Float.isInfinite(density) || density <= 0f) {
             throw new IllegalArgumentException("density must be finite and positive");
@@ -127,6 +139,7 @@ public final class RecipeDrawable extends Drawable {
         this.density = density;
         this.alpha = alpha;
         this.tintMode = tintMode;
+        this.sharedMatcher = sharedMatcher;
         if (configurations != 0) setChangingConfigurations(configurations);
         fillPaint.setStyle(Paint.Style.FILL);
         StrokeSpec stroke = recipe.stroke();
@@ -476,21 +489,159 @@ public final class RecipeDrawable extends Drawable {
     private static int multipliedAlpha(int first, int second) { return (first * second + 127) / 255; }
 
     /**
-     * Compiles the state table once per instance, on the first stateful lookup after construction.
+     * Resolves the state matcher lazily on stateful lookups after construction.
      *
-     * <p>Deliberately lazy: {@code ConstantState.newDrawable()} and XML inflation create many
-     * instances that may never change state, and preparing at construction would pay the table
-     * cost (up to ~2 ms at K=16) for each of them. The table depends only on rule order and
-     * conditions, so a cached instance stays valid for the immutable recipe.
+     * <ul>
+     *   <li>Rule lists with {@code size() <= 1} short-circuit directly without touching
+     *       {@link StateMatcherCache#shared()}.</li>
+     *   <li>Larger lists query {@link StateMatcherCache#shared()} on the first state change (or
+     *       reuse a matcher already stored in the {@code ConstantState}-shared cell).</li>
+     *   <li>When {@link StateMatcherCache#shared()} returns {@code null} and at most 64 distinct
+     *       condition IDs are reachable, the second state change promotes a standalone
+     *       {@link StateMatcher#prepare(StateColorList)} instance into the shared cell (never
+     *       constructing a {@code MODE_DIRECT} wrapper).</li>
+     * </ul>
      */
     private StateMatcher.PreparedMatcher stateMatcher() {
-        if (!stateMatcherResolved) {
+        if (stateMatcherResolved) return stateMatcher;
+        StateColorList rules = recipe.fill().stateColors();
+        if (rules.size() <= 1) {
             stateMatcherResolved = true;
-            // Shared, bounded cache: instances with the same rule conditions reuse one table, so
-            // the one-off preparation cost is amortized across them. Null means "use direct".
-            stateMatcher = StateMatcherCache.shared().acquire(recipe.fill().stateColors());
+            return null;
         }
-        return stateMatcher;
+        MatcherCell cell = sharedMatcher;
+        if (cell != null) {
+            StateMatcher.PreparedMatcher existing = cell.matcher;
+            if (existing != null) {
+                stateMatcher = existing;
+                stateMatcherResolved = true;
+                return existing;
+            }
+            if (cell.state == MATCHER_DIRECT_ONLY) {
+                stateMatcherResolved = true;
+                return null;
+            }
+        }
+        if (!stateMatcherDeferred) {
+            StateMatcher.PreparedMatcher cached = StateMatcherCache.shared().acquire(rules);
+            if (cached != null) {
+                stateMatcher = cached;
+                stateMatcherResolved = true;
+                if (cell != null) {
+                    synchronized (cell) {
+                        if (cell.matcher == null) {
+                            cell.matcher = cached;
+                            cell.state = MATCHER_RESOLVED;
+                        }
+                    }
+                }
+                return cached;
+            }
+            stateMatcherDeferred = true;
+            return null;
+        }
+        cell = ensureSharedMatcher();
+        if (cell == null) {
+            stateMatcherResolved = true;
+            return null;
+        }
+        synchronized (cell) {
+            if (cell.matcher != null) {
+                stateMatcher = cell.matcher;
+                stateMatcherResolved = true;
+                return cell.matcher;
+            }
+            if (cell.state == MATCHER_DIRECT_ONLY) {
+                stateMatcherResolved = true;
+                return null;
+            }
+            if (fitsBitmaskMatcher(rules)) {
+                StateMatcher.PreparedMatcher promoted = StateMatcher.prepare(rules);
+                cell.matcher = promoted;
+                cell.state = MATCHER_RESOLVED;
+                stateMatcher = promoted;
+                stateMatcherResolved = true;
+                return promoted;
+            }
+            cell.state = MATCHER_DIRECT_ONLY;
+            stateMatcherResolved = true;
+            return null;
+        }
+    }
+
+    private MatcherCell ensureSharedMatcher() {
+        FillSpec fill = recipe.fill();
+        if (fill.kind() != FillSpec.Kind.STATEFUL_SOLID || fill.stateColors().size() <= 1) {
+            return null;
+        }
+        MatcherCell cell = sharedMatcher;
+        if (cell == null) {
+            cell = new MatcherCell();
+            if (stateMatcherResolved && stateMatcher != null) {
+                cell.matcher = stateMatcher;
+                cell.state = MATCHER_RESOLVED;
+            }
+            sharedMatcher = cell;
+        }
+        return cell;
+    }
+
+    /** Matches {@code StateMatcher.PreparedMatcher.buildBitmaskPlan} reachability so {@code MODE_DIRECT} is never created. */
+    private static boolean fitsBitmaskMatcher(StateColorList rules) {
+        int count = rules.size();
+        int[] ids = new int[MAX_BITMASK_IDS];
+        int distinct = 0;
+        for (int i = 0; i < count; i++) {
+            StateSpec spec = rules.specAt(i);
+            int specSize = spec.size();
+            if (isContradictorySpec(spec, specSize)) {
+                continue;
+            }
+            boolean empty = true;
+            for (int j = 0; j < specSize; j++) {
+                int condition = spec.conditionAt(j);
+                if (condition == 0) break;
+                empty = false;
+                int id = condition > 0 ? condition : -condition;
+                boolean seen = false;
+                for (int k = 0; k < distinct; k++) {
+                    if (ids[k] == id) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (distinct == MAX_BITMASK_IDS) {
+                        return false;
+                    }
+                    ids[distinct++] = id;
+                }
+            }
+            if (empty) {
+                break;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isContradictorySpec(StateSpec spec, int specSize) {
+        for (int i = 0; i < specSize; i++) {
+            int a = spec.conditionAt(i);
+            if (a == 0) break;
+            int negA = -a;
+            for (int j = i + 1; j < specSize; j++) {
+                int b = spec.conditionAt(j);
+                if (b == 0) break;
+                if (b == negA) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Shared immutable-matcher holder carried by {@link RecipeState} across clones. */
+    private static final class MatcherCell {
+        volatile StateMatcher.PreparedMatcher matcher;
+        volatile byte state = MATCHER_UNRESOLVED;
     }
 
     /**
@@ -514,7 +665,7 @@ public final class RecipeDrawable extends Drawable {
      */
     @Override public ConstantState getConstantState() {
         if (explicitFilter != null || tint != null) return null;
-        return new RecipeState(recipe, density, alpha, tintMode, getChangingConfigurations());
+        return new RecipeState(recipe, density, alpha, tintMode, getChangingConfigurations(), ensureSharedMatcher());
     }
 
     /** This drawable already owns all mutable runtime objects independently. */
@@ -526,17 +677,20 @@ public final class RecipeDrawable extends Drawable {
         private final int alpha;
         private final PorterDuff.Mode tintMode;
         private final int configurations;
+        private final MatcherCell sharedMatcher;
 
-        RecipeState(DrawingRecipe recipe, float density, int alpha, PorterDuff.Mode tintMode, int configurations) {
+        RecipeState(DrawingRecipe recipe, float density, int alpha, PorterDuff.Mode tintMode,
+                int configurations, MatcherCell sharedMatcher) {
             this.recipe = recipe;
             this.density = density;
             this.alpha = alpha;
             this.tintMode = tintMode;
             this.configurations = configurations;
+            this.sharedMatcher = sharedMatcher;
         }
 
         @Override public Drawable newDrawable() {
-            return new RecipeDrawable(recipe, density, alpha, tintMode, configurations);
+            return new RecipeDrawable(recipe, density, alpha, tintMode, configurations, sharedMatcher);
         }
 
         @Override public int getChangingConfigurations() { return configurations; }

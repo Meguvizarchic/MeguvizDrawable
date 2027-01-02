@@ -38,6 +38,17 @@ public final class ViewSlots {
     private ViewSlots() {}
 
     /**
+     * Returns a {@link SlotBinding.Slot} backed by {@code view}'s background property using
+     * {@link PaddingPolicy#PRESERVE_HOST}.
+     *
+     * @param view target View; must be accessed on its owner (main) thread
+     * @throws NullPointerException if {@code view} is null
+     */
+    public static SlotBinding.Slot<Drawable> background(View view) {
+        return background(view, PaddingPolicy.PRESERVE_HOST);
+    }
+
+    /**
      * Returns a {@link SlotBinding.Slot} backed by {@code view}'s background property.
      *
      * <p>With {@link PaddingPolicy#PRESERVE_HOST}, writes preserve both absolute and RTL relative

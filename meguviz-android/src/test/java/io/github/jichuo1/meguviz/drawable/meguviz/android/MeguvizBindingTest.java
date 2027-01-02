@@ -782,4 +782,136 @@ public final class MeguvizBindingTest {
         assertEquals(1, combined.getSuppressed().length);
         assertSame(nonFatal, combined.getSuppressed()[0]);
     }
+
+    @Test public void threeArgFactoryCommitsPostedWorkAndRejectsClosedOrForeignThreadMailbox() throws Exception {
+        activate();
+        MeguvizBinding shortBinding = MeguvizBinding.create(lifecycle, resources, mailbox);
+        assertEquals(0L, shortBinding.scope().ownerEpoch());
+        assertEquals(0L, shortBinding.project().registryRevision());
+        assertTrue(shortBinding.isActive());
+
+        MeguvizBinding.Request req = shortBinding.begin("bg");
+        Res item = res("three-arg");
+        final AtomicReference<UpdateResult> outcome = new AtomicReference<UpdateResult>();
+        MeguvizBinding.Posting posting = shortBinding.post(req, item, ACCEPT, RELEASE, new MeguvizBinding.Listener() {
+            @Override public void onResult(UpdateResult result) { outcome.set(result); }
+            @Override public void onFailure(Throwable failure) { fail("unexpected failure: " + failure); }
+        });
+        assertTrue(posting.accepted());
+        dispatcher.drain();
+        driver.frame();
+        assertEquals(UpdateResult.COMMITTED, outcome.get());
+        assertEquals(0, item.released);
+        shortBinding.close();
+
+        // 3-arg factory with null mailbox behaves like 2-arg create: post throws ISE, commit succeeds.
+        MeguvizBinding noMailbox = MeguvizBinding.create(lifecycle, resources, null);
+        MeguvizBinding.Request noMailReq = noMailbox.begin("bg");
+        Res direct = res("no-mail");
+        try {
+            noMailbox.post(noMailReq, direct, ACCEPT, RELEASE, null);
+            fail("post without mailbox must fail");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("mailbox"));
+        }
+        assertEquals(UpdateResult.COMMITTED, noMailbox.commit(noMailReq, direct, ACCEPT, RELEASE));
+        assertEquals(0, direct.released);
+        noMailbox.close();
+
+        // Closed mailbox is rejected at construction.
+        BoundedMailbox closedMailbox = new BoundedMailbox(lifecycle, scheduler, error -> sinkError.set(error), 2, 2, 2);
+        closedMailbox.close();
+        try {
+            MeguvizBinding.create(lifecycle, resources, closedMailbox);
+            fail("closed mailbox must be rejected at construction");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+
+        // Mailbox owned by a different thread is rejected at construction.
+        final AtomicReference<BoundedMailbox> foreignMailbox = new AtomicReference<BoundedMailbox>();
+        final AtomicReference<LifecycleScope> foreignLifecycle = new AtomicReference<LifecycleScope>();
+        final AtomicReference<FrameScheduler> foreignScheduler = new AtomicReference<FrameScheduler>();
+        Thread other = new Thread(new Runnable() {
+            @Override public void run() {
+                Dispatcher otherDispatcher = new Dispatcher();
+                Driver otherDriver = new Driver();
+                FrameScheduler otherSched = new FrameScheduler(otherDispatcher, otherDriver, error -> {}, 4);
+                LifecycleScope otherLife = new LifecycleScope(otherDispatcher, error -> {});
+                BoundedMailbox otherBox = new BoundedMailbox(otherLife, otherSched, error -> {}, 2, 2, 2);
+                foreignScheduler.set(otherSched);
+                foreignLifecycle.set(otherLife);
+                foreignMailbox.set(otherBox);
+            }
+        });
+        other.start();
+        other.join();
+        try {
+            MeguvizBinding.create(lifecycle, resources, foreignMailbox.get());
+            fail("mailbox owned by a different thread must be rejected at construction");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+    }
+
+    @Test public void syncIsolatesRegistryIllegalStateExceptionWithoutClosingBinding() {
+        final AtomicReference<RuntimeException> registryError = new AtomicReference<RuntimeException>();
+        final AtomicLong customRev = new AtomicLong(1L);
+        MeguvizBinding custom = MeguvizBinding.create(lifecycle, resources, mailbox, new MeguvizBinding.RegistrySource() {
+            @Override public long revision() {
+                RuntimeException failNow = registryError.get();
+                if (failNow != null) throw failNow;
+                return customRev.get();
+            }
+        }, 11L);
+        lifecycle.setAttached(true);
+        lifecycle.setStarted(true);
+        assertTrue(custom.sync());
+
+        // Host IllegalStateException from registry.revision() must propagate without closing the binding.
+        IllegalStateException registryDown = new IllegalStateException("registry-temporarily-unavailable");
+        registryError.set(registryDown);
+        try {
+            custom.sync();
+            fail("registry IllegalStateException must propagate out of sync()");
+        } catch (IllegalStateException caught) {
+            assertSame(registryDown, caught);
+        }
+        registryError.set(null);
+        assertEquals("binding must remain open after registry ISE", BindingScope.State.BOUND, custom.scope().state());
+        assertTrue("binding still active after registry recovers", custom.isActive());
+
+        // Negative registry revision throws IllegalArgumentException without closing binding.
+        customRev.set(-1L);
+        try {
+            custom.sync();
+            fail("negative registry revision must be rejected");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("-1"));
+        }
+        customRev.set(2L);
+        assertTrue(custom.sync());
+        assertEquals(2L, custom.project().registryRevision());
+
+        // Closing ResourceState (not registry) still closes the binding cleanly via sync().
+        resources.close();
+        assertTrue(custom.sync());
+        assertEquals(BindingScope.State.CLOSED, custom.scope().state());
+    }
+
+    @Test public void beginFailureRollsBackNewlyAllocatedMailboxSlot() {
+        activate();
+        // Saturate BindingScope's 64-key request cap directly so scope.begin("overflow") throws ISE.
+        for (int i = 0; i < 64; i++) {
+            binding.scope().begin("direct-" + i);
+        }
+        assertEquals(0, binding.slotCountForTest());
+        try {
+            binding.begin("overflow");
+            fail("scope.begin beyond 64 keys must fail");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+        assertEquals("failed begin() must not leak a newly allocated mailbox slot", 0, binding.slotCountForTest());
+    }
 }

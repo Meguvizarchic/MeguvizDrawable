@@ -47,6 +47,7 @@ adb -s <device> shell am instrument -w -r io.github.jichuo1.meguviz.drawable.con
   - 独立消费夹具 `fixtures/consumer`（Gradle Metadata & POM）与 `fixtures/provider`（Gradle Metadata & POM）含 R8 构建全通过；
   - `tools/check_abi_superset.py` 全 6 模块相对 `docs/abi/1.0.0/*` 与 `:core` 相对 `docs/abi/1.2.0/core-api.txt` 均通过；`tools/verify_candidate_licenses.py` 12/12 通过；4 个纯 Java 模块 staged POM 零 `kotlin-stdlib` 泄漏。
 - **静默宿主 JVM 基准**：见 [PERFORMANCE_GUIDE.md](PERFORMANCE_GUIDE.md)（`FlightCacheAllocationProbe` `0 / 40 / 0 B`、`FlightRetentionProbe` `0/14 violations=0`、`StateMatcherProbe` `pilot8 6.12×` / `budgetFallback 181.9×`、`BindingPostAllocationProbe` `0 / 64 / 185.3 B default & 208.0 B raw`）。
+- **自适应后端与 R8 规则增量覆盖（`1.2.3`）**：新增 `:core` `META-INF/proguard/meguviz-drawable-core.pro`、`:android` `consumer-rules.pro` 与 `:meguviz-android` `consumer-rules.pro`；补充 `AndroidWave2ContractTest`、`compose` 单元测试、`CoreOptimizationContractTest` 与 `FlightRetentionProbe` 终态 `owner == null` 断言；独立消费夹具 `fixtures/consumer` 已扩展至在 R8 混淆且零 `kotlin-stdlib` 约束下端到端覆盖 `ShapeSpec.roundRect(4参)`、`ViewSlots.background(1参)`、`RecipeRipples`、`OwnedDrawableWrapper`、`FlightCache`、`BitmapWeigher` 与 `DrawableMemoryPolicies`；根 `centralBundle` 调整为全 6 模块（含 `:lumen`）一致版本打包。
 
 ## 适用范围与验证说明
 

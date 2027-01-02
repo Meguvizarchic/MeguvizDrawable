@@ -8,13 +8,17 @@
 
 package io.github.jichuo1.meguviz.drawable.android;
 
+import android.annotation.TargetApi;
 import android.graphics.Bitmap;
+import android.graphics.Gainmap;
+import android.os.Build;
 
 import io.github.jichuo1.meguviz.drawable.cache.FlightCache;
 
 /**
  * Weighs a {@link Bitmap} by its allocation size in bytes ({@link Bitmap#getAllocationByteCount()}),
- * for a byte-capped {@link FlightCache}.
+ * plus any Ultra HDR {@link Gainmap} backing bitmap on API 34+, for a byte-capped
+ * {@link FlightCache}.
  *
  * <p>Returns {@code 0L} for an already recycled bitmap rather than throwing; {@link FlightCache}
  * itself never calls {@link Bitmap#recycle()} on eviction because an evicted bitmap may still be
@@ -26,11 +30,33 @@ public final class BitmapWeigher implements FlightCache.Weigher<Bitmap> {
 
     private BitmapWeigher() {}
 
-    /** Returns {@code bitmap.getAllocationByteCount()}, or {@code 0L} if already recycled. */
+    /**
+     * Returns {@code bitmap.getAllocationByteCount()} (plus any API 34+ Ultra HDR gainmap bitmap
+     * allocation bytes), or {@code 0L} if already recycled.
+     */
     @Override public long weigh(Bitmap bitmap) {
         if (bitmap == null) throw new NullPointerException("bitmap");
         if (bitmap.isRecycled()) return 0L;
         int bytes = bitmap.getAllocationByteCount();
-        return bytes > 0 ? bytes : 0L;
+        long total = bytes > 0 ? bytes : 0L;
+        if (Build.VERSION.SDK_INT >= 34) {
+            total += Api34.gainmapBytes(bitmap);
+        }
+        return total;
+    }
+
+    @TargetApi(34)
+    static final class Api34 {
+        private Api34() {}
+
+        static long gainmapBytes(Bitmap bitmap) {
+            if (!bitmap.hasGainmap()) return 0L;
+            Gainmap gainmap = bitmap.getGainmap();
+            if (gainmap == null) return 0L;
+            Bitmap contents = gainmap.getGainmapContents();
+            if (contents == null || contents.isRecycled()) return 0L;
+            int gainmapBytes = contents.getAllocationByteCount();
+            return gainmapBytes > 0 ? gainmapBytes : 0L;
+        }
     }
 }

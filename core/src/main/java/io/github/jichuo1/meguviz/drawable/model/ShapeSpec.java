@@ -63,6 +63,29 @@ public final class ShapeSpec {
         return new ShapeSpec(Kind.ROUND_RECT, radius, null);
     }
     /**
+     * Creates a rounded rectangle with circular corners {@code (topLeft, topRight, bottomRight,
+     * bottomLeft)}. Automatically collapses to the uniform fast path when all four corners match.
+     *
+     * @throws NullPointerException if any corner radius is null
+     * @throws IllegalArgumentException if any corner radius is negative
+     */
+    public static ShapeSpec roundRect(Length topLeft, Length topRight, Length bottomRight, Length bottomLeft) {
+        if (topLeft == null) throw new NullPointerException("topLeft");
+        if (topRight == null) throw new NullPointerException("topRight");
+        if (bottomRight == null) throw new NullPointerException("bottomRight");
+        if (bottomLeft == null) throw new NullPointerException("bottomLeft");
+        if (topLeft.value() < 0 || topRight.value() < 0
+                || bottomRight.value() < 0 || bottomLeft.value() < 0) {
+            throw new IllegalArgumentException("negative radius");
+        }
+        if (topLeft.equals(topRight) && topLeft.equals(bottomRight) && topLeft.equals(bottomLeft)) {
+            return new ShapeSpec(Kind.ROUND_RECT, topLeft, null);
+        }
+        return new ShapeSpec(Kind.ROUND_RECT, null, new Length[] {
+                topLeft, topLeft, topRight, topRight, bottomRight, bottomRight, bottomLeft, bottomLeft
+        });
+    }
+    /**
      * Creates a rounded rectangle from eight non-negative corner components in
      * {@code (TLx, TLy, TRx, TRy, BRx, BRy, BLx, BLy)} order. Automatically collapses to the
      * uniform fast path if all eight components are equal.

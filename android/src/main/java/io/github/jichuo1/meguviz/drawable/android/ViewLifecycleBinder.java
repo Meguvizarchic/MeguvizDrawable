@@ -47,7 +47,7 @@ public final class ViewLifecycleBinder implements View.OnAttachStateChangeListen
         if (source == null) throw new NullPointerException("source");
         BindingScope.State state = scope.state();
         if (state == BindingScope.State.CREATED) throw new IllegalStateException("bind the scope first");
-        if (state == BindingScope.State.CLOSED) throw new IllegalStateException("closed");
+        if (state == BindingScope.State.CLOSED) throw new IllegalStateException("scope is closed");
         // Resume before registering so a failing EnvironmentSource leaves neither the View nor
         // the scope with a half-open binder attached.
         if (view.isAttachedToWindow() && state == BindingScope.State.SUSPENDED) {

@@ -36,7 +36,9 @@ public final class ShapeProviderConformance {
     /** Returns one message per violated vector; an empty list means every vector passed. */
     public static List<String> check(ShapeProviderDescriptor descriptor, ShapeProviderFactory factory,
             List<ShapeRequest> requests) {
-        if (descriptor == null || factory == null || requests == null) throw new NullPointerException("arguments");
+        if (descriptor == null || factory == null || requests == null) {
+            throw new NullPointerException("descriptor, factory and requests are required");
+        }
         if (requests.isEmpty() || requests.size() > MAX_REQUESTS) {
             throw new IllegalArgumentException("between 1 and " + MAX_REQUESTS + " requests required");
         }

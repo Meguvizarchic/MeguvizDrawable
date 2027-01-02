@@ -330,7 +330,6 @@ final class ProviderExtensionContractTest {
         scope.close();
     }
 
-    private static void invalid(Runnable action) { fails(IllegalArgumentException.class, action); }
     /** Counts one check for a group of actions that must all be rejected. */
     private static void invalidAll(Runnable... actions) {
         for (Runnable action : actions) {

@@ -136,7 +136,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
         // beyond the Ticket itself while preserving reflective retention contracts). subscriber,
         // flight, prevOrValue and next are all cleared to null at every terminal state.
         private final Ticket<V> subscription;
-        private final FlightCache<?, V> owner;
+        private volatile FlightCache<?, V> owner;
         private Subscriber<V> subscriber;
         private Flight<?, V> flight;
         // Disjoint lifetimes: holds the cached V when statusCode == STATUS_READY; holds the
@@ -169,7 +169,13 @@ public final class FlightCache<K, V> implements AutoCloseable {
          * (or there was nothing to cancel). Owner thread only.
          */
         public boolean cancel() {
-            return subscription != null && owner.cancel(this);
+            if (subscription == null) return false;
+            FlightCache<?, V> currentOwner = this.owner;
+            if (currentOwner != null) return currentOwner.cancel(this);
+            // owner is volatile: reading null observes any prior cancelled/delivered write.
+            if (cancelled || delivered) return false;
+            cancelled = true;
+            return true;
         }
 
         @SuppressWarnings("unchecked")
@@ -405,10 +411,13 @@ public final class FlightCache<K, V> implements AutoCloseable {
     // Lock-free pending LRU touch stack + monotonic access sequence (API 1 Atomic primitives).
     private final AtomicReference<CacheEntry<K, V>> pendingHead = new AtomicReference<CacheEntry<K, V>>();
     private final AtomicLong accessClock = new AtomicLong();
+    private static final int INITIAL_DRAIN_CAP = 16;
+    private static final int SHRINK_HYSTERESIS = 8;
     // Reusable scratch arrays under lock for sorting drained touches by accessClock (zero steady-state alloc).
     @SuppressWarnings("unchecked")
-    private CacheEntry<K, V>[] drainScratch = (CacheEntry<K, V>[]) new CacheEntry<?, ?>[16];
-    private long[] drainAccess = new long[16];
+    private CacheEntry<K, V>[] drainScratch = (CacheEntry<K, V>[]) new CacheEntry<?, ?>[INITIAL_DRAIN_CAP];
+    private long[] drainAccess = new long[INITIAL_DRAIN_CAP];
+    private int drainShrinkStreak;
 
     // Active flights map (field name preserved for reflective contract tests).
     private final Map<K, Flight<K, V>> flights = new LinkedHashMap<K, Flight<K, V>>();
@@ -581,10 +590,12 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     counts[STARTED]--;
                     counts[REJECTED]++;
                     flight.removeSubscriber(ticket);
+                    ticket.cancelled = true;
                     ticket.subscriber = null;
                     ticket.flight = null;
                     ticket.prevOrValue = null;
                     ticket.next = null;
+                    ticket.owner = null;
                     others = drain(flight);
                 }
             }
@@ -677,21 +688,29 @@ public final class FlightCache<K, V> implements AutoCloseable {
         List<Eviction<K, V>> evicted = null;
         long reclaimed = 0L;
         synchronized (lock) {
-            if (closed || lruHead == null) return 0L;
-            drainPendingTouches();
-            while (lruHead != null && (maxWeight == 0L || weight > maxWeight)) {
-                CacheEntry<K, V> victim = lruHead;
-                unlinkLru(victim);
-                victim.resident = false;
-                map.remove(victim.key, victim);
-                entryCount--;
-                weight -= victim.weight;
-                reclaimed += victim.weight;
-                counts[EVICTIONS]++;
-                if (listener != null) {
-                    if (evicted == null) evicted = new ArrayList<Eviction<K, V>>();
-                    evicted.add(new Eviction<K, V>(victim.key, victim.value, EvictionReason.CAPACITY));
+            if (closed) return 0L;
+            if (lruHead == null) {
+                if (maxWeight == 0L) resetDrainBuffers();
+                return 0L;
+            }
+            try {
+                drainPendingTouches();
+                while (lruHead != null && (maxWeight == 0L || weight > maxWeight)) {
+                    CacheEntry<K, V> victim = lruHead;
+                    unlinkLru(victim);
+                    victim.resident = false;
+                    map.remove(victim.key, victim);
+                    entryCount--;
+                    weight -= victim.weight;
+                    reclaimed += victim.weight;
+                    counts[EVICTIONS]++;
+                    if (listener != null) {
+                        if (evicted == null) evicted = new ArrayList<Eviction<K, V>>();
+                        evicted.add(new Eviction<K, V>(victim.key, victim.value, EvictionReason.CAPACITY));
+                    }
                 }
+            } finally {
+                if (maxWeight == 0L) resetDrainBuffers();
             }
         }
         notifyEvicted(evicted);
@@ -750,6 +769,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
             entryCount = 0;
             weight = 0;
             clearPendingStack();
+            resetDrainBuffers();
             for (Flight<K, V> flight : flights.values()) {
                 flight.cancelled = true;
                 // Collect the task so a queued task can still be removed from a ThreadPoolExecutor
@@ -765,12 +785,13 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     Ticket<V> nextSub = sub.next;
                     sub.cancelled = true;
                     // close() is terminal for every subscriber, including ones a caller still holds
-                    // a Ticket for; break the Ticket -> Flight/Subscriber/neighbor chain.
+                    // a Ticket for; break the Ticket -> Cache/Flight/Subscriber/neighbor chain.
                     sub.subscriber = null;
                     sub.flight = null;
                     sub.prevOrValue = null;
                     sub.next = null;
                     sub.linked = false;
+                    sub.owner = null;
                     sub = nextSub;
                 }
                 flight.subHead = null;
@@ -849,6 +870,10 @@ public final class FlightCache<K, V> implements AutoCloseable {
             }
             targets = drain(flight);
         }
+        if (isFatal(failure)) {
+            releaseAll(targets);
+            throw (Error) failure;
+        }
         notifyEvicted(evicted);
         if (targets != null) deliverAll(targets, value, failure);
         if (failure instanceof Error) throw (Error) failure;
@@ -896,7 +921,9 @@ public final class FlightCache<K, V> implements AutoCloseable {
     }
 
     private void recordHit(CacheEntry<K, V> entry) {
-        int stripe = ((int) Thread.currentThread().getId() & (HIT_STRIPES - 1)) * HIT_STRIDE;
+        long tid = Thread.currentThread().getId();
+        int mixed = (int) (tid ^ (tid >>> 32)) * 0x9E3779B9;
+        int stripe = (mixed >>> 29) * HIT_STRIDE;
         hitStripes.getAndIncrement(stripe);
         // Fast skip: if entry is already MRU and no other touches are pending, LRU order is unchanged.
         if (entry == lruTail && pendingHead.get() == null) {
@@ -940,6 +967,9 @@ public final class FlightCache<K, V> implements AutoCloseable {
             if (stack.resident) {
                 moveToTail(stack);
             }
+            if (drainScratch.length > INITIAL_DRAIN_CAP) {
+                maybeShrinkDrain(1);
+            }
             return;
         }
         CacheEntry<K, V>[] scratch = drainScratch;
@@ -965,6 +995,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
                         access = grownAccess;
                         drainScratch = grown;
                         drainAccess = grownAccess;
+                        drainShrinkStreak = 0;
                     }
                     scratch[n] = node;
                     access[n] = ts;
@@ -984,10 +1015,18 @@ public final class FlightCache<K, V> implements AutoCloseable {
             if (failure instanceof Error) throw (Error) failure;
             throw (RuntimeException) failure;
         }
-        if (n == 0) return;
+        if (n == 0) {
+            if (drainScratch.length > INITIAL_DRAIN_CAP) {
+                maybeShrinkDrain(0);
+            }
+            return;
+        }
         if (n == 1) {
             moveToTail(scratch[0]);
             scratch[0] = null;
+            if (drainScratch.length > INITIAL_DRAIN_CAP) {
+                maybeShrinkDrain(1);
+            }
             return;
         }
         // Sort touched entries by ascending snapshot timestamp so the most recently accessed becomes lruTail.
@@ -997,6 +1036,34 @@ public final class FlightCache<K, V> implements AutoCloseable {
             scratch[i] = null;
             moveToTail(entry);
         }
+        if (drainScratch.length > INITIAL_DRAIN_CAP) {
+            maybeShrinkDrain(n);
+        }
+    }
+
+    /** Caller holds lock. Shrinks drain buffers by half after sustained low utilization. */
+    @SuppressWarnings("unchecked")
+    private void maybeShrinkDrain(int drained) {
+        if (drained <= (drainScratch.length >>> 2)) {
+            if (++drainShrinkStreak >= SHRINK_HYSTERESIS) {
+                int newCap = Math.max(INITIAL_DRAIN_CAP, drainScratch.length >>> 1);
+                drainScratch = (CacheEntry<K, V>[]) new CacheEntry<?, ?>[newCap];
+                drainAccess = new long[newCap];
+                drainShrinkStreak = 0;
+            }
+        } else {
+            drainShrinkStreak = 0;
+        }
+    }
+
+    /** Caller holds lock. Restores drain buffers to initial capacity. */
+    @SuppressWarnings("unchecked")
+    private void resetDrainBuffers() {
+        if (drainScratch.length > INITIAL_DRAIN_CAP) {
+            drainScratch = (CacheEntry<K, V>[]) new CacheEntry<?, ?>[INITIAL_DRAIN_CAP];
+            drainAccess = new long[INITIAL_DRAIN_CAP];
+        }
+        drainShrinkStreak = 0;
     }
 
     private static <K, V> void sortByAccess(CacheEntry<K, V>[] a, long[] ts, int n) {
@@ -1153,12 +1220,13 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     flight.cancelled = true;
                 }
             }
-            // Cancelled means terminal: a retained Ticket must not keep the callback, flight,
+            // Cancelled means terminal: a retained Ticket must not keep the cache, callback, flight,
             // or neighboring tickets alive.
             sub.subscriber = null;
             sub.flight = null;
             sub.prevOrValue = null;
             sub.next = null;
+            sub.owner = null;
             return true;
         }
     }
@@ -1175,6 +1243,11 @@ public final class FlightCache<K, V> implements AutoCloseable {
                     @Override public void run() { deliver(sub, value, failure); }
                 });
             } catch (Throwable rejected) {
+                if (isFatal(rejected)) {
+                    release(sub);
+                    releaseAll(cur);
+                    throw (Error) rejected;
+                }
                 accepted = false;
             }
             if (!accepted) {
@@ -1185,14 +1258,38 @@ public final class FlightCache<K, V> implements AutoCloseable {
         }
     }
 
-    /** Clears a terminal subscriber's outbound references. Caller may or may not hold the lock. */
+    /** Clears a terminal subscriber's outbound references including owner. Caller may or may not hold the lock. */
     private void release(Ticket<V> sub) {
         synchronized (lock) {
             sub.subscriber = null;
             sub.flight = null;
             sub.prevOrValue = null;
             sub.next = null;
+            sub.owner = null;
         }
+    }
+
+    /** Clears outbound references for a detached ticket chain without allocating. */
+    private void releaseAll(Ticket<V> head) {
+        if (head == null) return;
+        synchronized (lock) {
+            Ticket<V> cur = head;
+            while (cur != null) {
+                Ticket<V> next = cur.next;
+                cur.subscriber = null;
+                cur.flight = null;
+                cur.prevOrValue = null;
+                cur.next = null;
+                cur.owner = null;
+                cur = next;
+            }
+        }
+    }
+
+    private static boolean isFatal(Throwable error) {
+        return error instanceof VirtualMachineError
+                || error instanceof ThreadDeath
+                || error instanceof LinkageError;
     }
 
     private void deliver(Ticket<V> sub, V value, Throwable failure) {
@@ -1203,10 +1300,12 @@ public final class FlightCache<K, V> implements AutoCloseable {
             // keeps the documented "no subscriber is called after close" promise.
             if (sub.cancelled || closed) {
                 stale.incrementAndGet();
+                sub.cancelled = true;
                 sub.subscriber = null;
                 sub.flight = null;
                 sub.prevOrValue = null;
                 sub.next = null;
+                sub.owner = null;
                 return;
             }
             // Once delivered == true, cancel() immediately returns false and never reads subscriber
@@ -1217,6 +1316,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
             sub.flight = null;
             sub.prevOrValue = null;
             sub.next = null;
+            sub.owner = null;
         }
         if (target == null || !target.isCurrent()) {
             stale.incrementAndGet();
@@ -1253,6 +1353,7 @@ public final class FlightCache<K, V> implements AutoCloseable {
             try {
                 listener.onEvicted(eviction.key, eviction.value, eviction.reason);
             } catch (Throwable failure) {
+                if (isFatal(failure)) throw (Error) failure;
                 listenerFailures.incrementAndGet();
             }
         }

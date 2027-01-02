@@ -8,16 +8,24 @@
 
 package io.github.jichuo1.meguviz.drawable.android;
 
+import android.annotation.TargetApi;
 import android.content.res.ColorStateList;
 import android.graphics.Outline;
+import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.view.View;
 
+import io.github.jichuo1.meguviz.drawable.core.CornerRadii;
 import io.github.jichuo1.meguviz.drawable.model.DrawingRecipe;
 import io.github.jichuo1.meguviz.drawable.model.FillSpec;
 import io.github.jichuo1.meguviz.drawable.model.Length;
 import io.github.jichuo1.meguviz.drawable.model.ShapeSpec;
+import io.github.jichuo1.meguviz.drawable.model.StateColorList;
+
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Opt-in factories for standard {@link RippleDrawable} instances backed by {@link RecipeDrawable}
@@ -28,11 +36,13 @@ import io.github.jichuo1.meguviz.drawable.model.ShapeSpec;
  * geometry for built-in convex shapes (rectangles, ellipses, uniform rounded rectangles) should use
  * these helpers instead of hand-writing anonymous {@link RippleDrawable} subclasses.</p>
  *
- * <p>Asymmetric rounded rectangles cannot be represented by API 21 {@link Outline#setRoundRect}, so
- * their outline stays empty with {@code 0f} alpha while the ripple mask still clips to the exact
- * asymmetric shape. Like {@link RecipeDrawable}, each returned {@link RippleDrawable} is confined
- * to one View on the main thread, fixes its display density at creation (rebuild on foldable/DPI
- * changes), and must never be stored as a value in a {@code WeakHashMap<View, ...>}.</p>
+ * <p>Asymmetric rounded rectangles cannot be represented by API 21 {@link Outline#setRoundRect}: on
+ * API 30+ their outline routes through {@link Outline#setPath(Path)} (checked with
+ * {@link Outline#canClip()}), while API 21–29 degrade to an empty {@code 0f}-alpha outline; in all
+ * cases the ripple mask clips to the exact asymmetric shape. Like {@link RecipeDrawable}, each
+ * returned {@link RippleDrawable} is confined to one View on the main thread, fixes its display
+ * density at creation (rebuild on foldable/DPI changes), and must never be stored as a value in a
+ * {@code WeakHashMap<View, ...>}.</p>
  */
 public final class RecipeRipples {
     static final int OUTLINE_EMPTY = 0;
@@ -41,6 +51,9 @@ public final class RecipeRipples {
     static final int OUTLINE_ROUND_RECT = 3;
 
     private static final FillSpec MASK_FILL = FillSpec.solid(0xFFFFFFFF);
+    private static final int MASK_CACHE_SIZE = 32;
+    private static final AtomicReferenceArray<DrawingRecipe> MASK_CACHE =
+            new AtomicReferenceArray<DrawingRecipe>(MASK_CACHE_SIZE);
 
     private RecipeRipples() {}
 
@@ -161,7 +174,15 @@ public final class RecipeRipples {
 
     static DrawingRecipe maskRecipe(ShapeSpec shape) {
         if (shape == null) throw new NullPointerException("shape");
-        return DrawingRecipe.of(shape, MASK_FILL);
+        int hash = shape.hashCode();
+        int slot = ((hash ^ (hash >>> 16)) * 0x9E3779B9) >>> 27;
+        DrawingRecipe cached = MASK_CACHE.get(slot);
+        if (cached != null && shape.equals(cached.shape())) {
+            return cached;
+        }
+        DrawingRecipe created = DrawingRecipe.of(shape, MASK_FILL);
+        MASK_CACHE.set(slot, created);
+        return created;
     }
 
     static void validateDensity(float density) {
@@ -175,10 +196,7 @@ public final class RecipeRipples {
      * bounds size, or {@link #OUTLINE_EMPTY} for empty bounds or asymmetric rounded rectangles.
      */
     static int resolveOutlineKind(ShapeSpec shape, float density, float width, float height) {
-        if (shape == null || Float.isNaN(density) || Float.isInfinite(density) || density <= 0f
-                || Float.isNaN(width) || Float.isNaN(height)
-                || Float.isInfinite(width) || Float.isInfinite(height)
-                || width <= 0f || height <= 0f) {
+        if (shape == null || !isValidMetrics(density, width, height)) {
             return OUTLINE_EMPTY;
         }
         switch (shape.kind()) {
@@ -202,10 +220,7 @@ public final class RecipeRipples {
      */
     static float resolveOutlineRadius(ShapeSpec shape, float density, float width, float height) {
         if (shape == null || shape.kind() != ShapeSpec.Kind.ROUND_RECT
-                || Float.isNaN(density) || Float.isInfinite(density) || density <= 0f
-                || Float.isNaN(width) || Float.isNaN(height)
-                || Float.isInfinite(width) || Float.isInfinite(height)
-                || width <= 0f || height <= 0f) {
+                || !isValidMetrics(density, width, height)) {
             return -1f;
         }
         Length uniform = shape.uniformRadius();
@@ -223,8 +238,8 @@ public final class RecipeRipples {
 
     /**
      * Computes the outline alpha in {@code [0, 1]} for {@code contentRecipe} and drawable alpha.
-     * Transparent solid fills and mask-only ripples report {@code 0f} so they clip without casting
-     * an opaque elevation shadow.
+     * Transparent solid fills, all-transparent stateful fills, and mask-only ripples report
+     * {@code 0f} so they clip without casting an opaque elevation shadow.
      */
     static float resolveOutlineAlpha(DrawingRecipe contentRecipe, int drawableAlpha) {
         if (contentRecipe == null || drawableAlpha <= 0) return 0f;
@@ -235,7 +250,44 @@ public final class RecipeRipples {
             int combined = (fillAlpha * clampedAlpha + 127) / 255;
             return combined / 255f;
         }
+        if (fill.kind() == FillSpec.Kind.STATEFUL_SOLID) {
+            int maxAlpha = fill.fallbackColor() >>> 24;
+            StateColorList stateColors = fill.stateColors();
+            int count = stateColors.size();
+            for (int i = 0; i < count; i++) {
+                int entryAlpha = stateColors.colorAt(i) >>> 24;
+                if (entryAlpha > maxAlpha) maxAlpha = entryAlpha;
+                if (maxAlpha == 255) break;
+            }
+            if (maxAlpha == 0) return 0f;
+            int combined = (maxAlpha * clampedAlpha + 127) / 255;
+            return combined / 255f;
+        }
         return clampedAlpha / 255f;
+    }
+
+    private static boolean isValidMetrics(float density, float width, float height) {
+        return !Float.isNaN(density) && !Float.isInfinite(density) && density > 0f
+                && !Float.isNaN(width) && !Float.isNaN(height)
+                && !Float.isInfinite(width) && !Float.isInfinite(height)
+                && width > 0f && height > 0f;
+    }
+
+    /** Populates {@code radiiOut} with normalized asymmetric radii; returns false if any component is NaN. */
+    static boolean resolveAsymmetricRadii(ShapeSpec shape, float density, float width, float height, float[] radiiOut) {
+        if (shape == null || shape.kind() != ShapeSpec.Kind.ROUND_RECT
+                || !isValidMetrics(density, width, height)) {
+            return false;
+        }
+        float edgeCap = Math.max(width, height);
+        for (int i = 0; i < 8; i++) {
+            float raw = resolveComponent(shape.radiusAt(i), density, width, height);
+            if (Float.isNaN(raw)) return false;
+            if (Float.isInfinite(raw)) raw = raw > 0f ? edgeCap : 0f;
+            radiiOut[i] = raw;
+        }
+        CornerRadii.normalizeInto(width, height, radiiOut, radiiOut);
+        return true;
     }
 
     private static float resolveComponent(Length length, float density, float width, float height) {
@@ -258,11 +310,29 @@ public final class RecipeRipples {
         return raw;
     }
 
+    @TargetApi(30)
+    static final class Api30 {
+        private Api30() {}
+
+        static boolean setPath(Outline outline, Path path) {
+            outline.setPath(path);
+            return outline.canClip();
+        }
+    }
+
     private static final class ShapeOutlineRippleDrawable extends RippleDrawable {
         private final RecipeDrawable content;
         private final DrawingRecipe contentRecipe;
         private final ShapeSpec shape;
         private final float density;
+        private Path outlinePath;
+        private float[] outlineRadii;
+        private RectF outlineBounds;
+        private int lastLeft;
+        private int lastTop;
+        private int lastRight;
+        private int lastBottom;
+        private boolean hasOutlinePath;
 
         ShapeOutlineRippleDrawable(ColorStateList rippleColor, RecipeDrawable content, RecipeDrawable mask,
                 DrawingRecipe contentRecipe, ShapeSpec shape, float density) {
@@ -276,33 +346,23 @@ public final class RecipeRipples {
         @Override public void getOutline(Outline outline) {
             Rect bounds = getBounds();
             if (bounds.isEmpty()) {
+                hasOutlinePath = false;
                 outline.setEmpty();
                 outline.setAlpha(0f);
                 return;
             }
             float width = (float) ((double) bounds.right - bounds.left);
             float height = (float) ((double) bounds.bottom - bounds.top);
-            if (Float.isNaN(width) || Float.isNaN(height)
-                    || Float.isInfinite(width) || Float.isInfinite(height)
-                    || width <= 0f || height <= 0f) {
-                outline.setEmpty();
-                outline.setAlpha(0f);
-                return;
-            }
-            switch (shape.kind()) {
-                case RECTANGLE:
+            int kind = resolveOutlineKind(shape, density, width, height);
+            switch (kind) {
+                case OUTLINE_RECT:
                     outline.setRect(bounds);
                     break;
-                case ELLIPSE:
+                case OUTLINE_OVAL:
                     outline.setOval(bounds);
                     break;
-                case ROUND_RECT: {
+                case OUTLINE_ROUND_RECT: {
                     float radius = resolveOutlineRadius(shape, density, width, height);
-                    if (radius < 0f) {
-                        outline.setEmpty();
-                        outline.setAlpha(0f);
-                        return;
-                    }
                     if (radius > 0f) {
                         outline.setRoundRect(bounds, radius);
                     } else {
@@ -311,12 +371,48 @@ public final class RecipeRipples {
                     break;
                 }
                 default:
+                    if (Build.VERSION.SDK_INT >= 30 && applyAsymmetricOutline(outline, bounds, width, height)) {
+                        break;
+                    }
                     outline.setEmpty();
                     outline.setAlpha(0f);
                     return;
             }
             int drawableAlpha = content != null ? content.getAlpha() : 0;
             outline.setAlpha(resolveOutlineAlpha(contentRecipe, drawableAlpha));
+        }
+
+        private boolean applyAsymmetricOutline(Outline outline, Rect bounds, float width, float height) {
+            if (shape.kind() != ShapeSpec.Kind.ROUND_RECT
+                    || (float) bounds.right <= (float) bounds.left
+                    || (float) bounds.bottom <= (float) bounds.top) {
+                hasOutlinePath = false;
+                return false;
+            }
+            if (!hasOutlinePath || bounds.left != lastLeft || bounds.top != lastTop
+                    || bounds.right != lastRight || bounds.bottom != lastBottom) {
+                if (outlineRadii == null) {
+                    outlineRadii = new float[8];
+                }
+                if (!resolveAsymmetricRadii(shape, density, width, height, outlineRadii)) {
+                    hasOutlinePath = false;
+                    return false;
+                }
+                if (outlinePath == null) {
+                    outlinePath = new Path();
+                    outlineBounds = new RectF();
+                } else {
+                    outlinePath.reset();
+                }
+                outlineBounds.set(bounds);
+                outlinePath.addRoundRect(outlineBounds, outlineRadii, Path.Direction.CW);
+                lastLeft = bounds.left;
+                lastTop = bounds.top;
+                lastRight = bounds.right;
+                lastBottom = bounds.bottom;
+                hasOutlinePath = true;
+            }
+            return Api30.setPath(outline, outlinePath);
         }
     }
 }

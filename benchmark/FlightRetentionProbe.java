@@ -9,7 +9,6 @@
 package io.github.jichuo1.meguviz.drawable.benchmark;
 
 import io.github.jichuo1.meguviz.drawable.cache.FlightCache;
-import io.github.jichuo1.meguviz.drawable.cache.FlightCache.Status;
 import io.github.jichuo1.meguviz.drawable.cache.FlightCache.Ticket;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -210,14 +209,12 @@ public final class FlightRetentionProbe {
         boolean subSubscriberNull = sub == null || get(sub, "subscriber") == null;
         boolean flightProducerNull = flight == null || get(flight, "producer") == null;
         boolean flightTaskNull = flight == null || get(flight, "task") == null;
-        // READY/REJECTED tickets own nothing and must not hold the cache. A terminal STARTED/JOINED
-        // ticket still holds owner=cache (cancel needs it while active), so the owner chain can keep
-        // the shared cache alive; the reduction here is that the ticket no longer reaches the
-        // subscriber, the flight, the producer or the flight task. close() leaves flight.task alone
-        // because the task is assigned outside the lock and the flight is already unreachable.
-        boolean ownerOk = sub != null || ownerNull;
+        // Every terminal ticket (including completed, cancelled, closed, poster-refused, READY and
+        // REJECTED) must clear owner=null so retained tickets never pin the shared cache. close()
+        // leaves flight.task alone because the task is assigned outside the lock and the flight is
+        // already unreachable.
         boolean taskOk = !requireTaskNull || flightTaskNull;
-        if (!ownerOk || !subFlightNull || !subSubscriberNull || !flightProducerNull || !taskOk) {
+        if (!ownerNull || !subFlightNull || !subSubscriberNull || !flightProducerNull || !taskOk) {
             violations++;
         }
         retainedTickets.add(ticket);

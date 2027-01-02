@@ -162,7 +162,7 @@ public final class BindingScope implements AutoCloseable {
         if (state == State.CLOSED) return false;
         enter();
         try {
-            if (state == State.CREATED) throw new IllegalStateException("not bound");
+            if (state == State.CREATED) throw new IllegalStateException("scope is not bound");
             if (state != State.BOUND) return false;
             state = State.SUSPENDED;
             bindingEpoch++;
@@ -180,7 +180,7 @@ public final class BindingScope implements AutoCloseable {
         if (state == State.CLOSED) return false;
         enter();
         try {
-            if (state == State.CREATED) throw new IllegalStateException("not bound");
+            if (state == State.CREATED) throw new IllegalStateException("scope is not bound");
             if (state != State.SUSPENDED) return false;
             environment = current;
             environmentVersion++;
@@ -220,7 +220,7 @@ public final class BindingScope implements AutoCloseable {
         if (resource == null) throw new NullPointerException("resource");
         enter();
         try {
-            if (state == State.CLOSED) throw new IllegalStateException("closed");
+            if (state == State.CLOSED) throw new IllegalStateException("scope is closed");
             appendResource(resource);
             return resource;
         } finally {
@@ -230,19 +230,20 @@ public final class BindingScope implements AutoCloseable {
 
     /**
      * Creates a binding for one host property whose claim is tied to this
-     * scope: its owner token is the scope and it is closed with it.
+     * scope: its owner token is the scope and it is closed with it. Closing the
+     * returned binding early releases the key reservation immediately.
      */
     public <T> SlotBinding<T> slot(String key, SlotBinding.Slot<T> slot, SlotBinding.Releaser<T> releaser) {
         requireKey(key);
         if (slot == null) throw new NullPointerException("slot");
         enter();
         try {
-            if (state == State.CLOSED) throw new IllegalStateException("closed");
+            if (state == State.CLOSED) throw new IllegalStateException("scope is closed");
             reserveKey(key);
             final SlotBinding<T> binding = new SlotBinding<T>(slot, this, releaser);
-            appendResource(new Releasable() {
-                @Override public void release() { binding.close(); }
-            });
+            final SlotResource resource = new SlotResource(key, binding);
+            resource.node = appendResource(resource);
+            binding.setCloseHook(resource);
             return binding;
         } finally {
             busy = false;
@@ -259,7 +260,7 @@ public final class BindingScope implements AutoCloseable {
         requireKey(key);
         enter();
         try {
-            if (state == State.CLOSED) throw new IllegalStateException("closed");
+            if (state == State.CLOSED) throw new IllegalStateException("scope is closed");
             reserveKey(key);
             final Claim claim = new Claim(key);
             claim.node = appendResource(new Releasable() {
@@ -315,6 +316,59 @@ public final class BindingScope implements AutoCloseable {
                 if (state == State.CLOSED) {
                     // BindingScope.close() may still be walking current.prev in reverse order;
                     // mark removed and drop releasable without severing the prev link.
+                    current.removed = true;
+                    current.releasable = null;
+                } else {
+                    unlinkResource(current);
+                }
+            }
+        }
+    }
+
+    private final class SlotResource implements Releasable, Runnable {
+        private final String key;
+        private final SlotBinding<?> binding;
+        private ResourceNode node;
+        private boolean released;
+
+        SlotResource(String key, SlotBinding<?> binding) {
+            this.key = key;
+            this.binding = binding;
+        }
+
+        @Override public void release() {
+            try {
+                binding.close();
+            } finally {
+                releaseFromScope();
+            }
+        }
+
+        @Override public void run() {
+            checkThread();
+            if (released) return;
+            if (state == State.CLOSED) {
+                releaseFromScope();
+                return;
+            }
+            enter();
+            try {
+                releaseFromScope();
+            } finally {
+                busy = false;
+            }
+        }
+
+        private void releaseFromScope() {
+            if (released) return;
+            released = true;
+            if (claimedKeys != null) {
+                claimedKeys.remove(key);
+            }
+            ResourceNode current = node;
+            if (current != null) {
+                node = null;
+                if (state == State.CLOSED) {
                     current.removed = true;
                     current.releasable = null;
                 } else {
@@ -503,7 +557,7 @@ public final class BindingScope implements AutoCloseable {
                 || error instanceof LinkageError;
     }
 
-    private static Throwable accumulate(Throwable first, Throwable next) {
+    static Throwable accumulate(Throwable first, Throwable next) {
         if (first == null) return next;
         if (first == next) return first;
         if ((!(first instanceof Error) && next instanceof Error)

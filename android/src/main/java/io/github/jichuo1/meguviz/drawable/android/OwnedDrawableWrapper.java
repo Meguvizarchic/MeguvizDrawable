@@ -166,6 +166,9 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
 
     @Override public void setHotspot(float x, float y) {
         requireOwner(); requireNotClosed();
+        if (Float.isNaN(x) || Float.isInfinite(x) || Float.isNaN(y) || Float.isInfinite(y)) {
+            throw new IllegalArgumentException("hotspot coordinates must be finite: (" + x + ", " + y + ")");
+        }
         if (child != null) child.setHotspot(x, y);
         hotspotSet = true; hotspotX = x; hotspotY = y;
     }
@@ -199,6 +202,9 @@ public final class OwnedDrawableWrapper extends Drawable implements Drawable.Cal
 
     @Override public void setAlpha(int value) {
         requireOwner(); requireNotClosed();
+        if (value < 0 || value > 255) {
+            throw new IllegalArgumentException("alpha must be in [0, 255]: " + value);
+        }
         if (child != null) child.setAlpha(value);
         alphaSet = true; alpha = value;
     }

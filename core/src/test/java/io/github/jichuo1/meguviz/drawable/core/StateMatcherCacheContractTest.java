@@ -123,8 +123,8 @@ public final class StateMatcherCacheContractTest {
     }
 
     private static void lruKeepsTheRecentlyUsedEntry() {
-        // Each K=6 table costs 128 B payload + key bytes (~168 B). A budget of 400 B holds two,
-        // so A -> B -> hit A -> insert C must evict B (the least recently used).
+        // Each K=6/R=6 entry costs 128 B table payload + key/conditions + overhead (528 B total).
+        // A budget of 1200 B holds two, so A -> B -> hit A -> insert C must evict B (LRU).
         int[] a = new int[6];
         int[] b = new int[6];
         int[] c = new int[6];
@@ -133,7 +133,7 @@ public final class StateMatcherCacheContractTest {
             b[i] = 0x01020000 + i;
             c[i] = 0x01030000 + i;
         }
-        StateMatcherCache cache = new StateMatcherCache(400);
+        StateMatcherCache cache = new StateMatcherCache(1200);
         StateMatcher.PreparedMatcher matcherA = cache.acquire(rules(1, 2, a));
         cache.acquire(rules(1, 2, b));
         check(cache.size() == 2, "the budget holds both entries");
@@ -193,8 +193,8 @@ public final class StateMatcherCacheContractTest {
     }
 
     private static void weightBoundEvictsLeastRecentlyUsed() {
-        // Each K=6 table costs 128 B + key; a 200 B budget keeps one entry at a time.
-        StateMatcherCache cache = new StateMatcherCache(200);
+        // Each K=6/R=6 entry costs 528 B; a 600 B budget keeps one entry at a time.
+        StateMatcherCache cache = new StateMatcherCache(600);
         int[] first = new int[6];
         int[] second = new int[6];
         for (int i = 0; i < 6; i++) {
@@ -203,7 +203,7 @@ public final class StateMatcherCacheContractTest {
         }
         cache.acquire(rules(1, 2, first));
         cache.acquire(rules(1, 2, second));
-        check(cache.size() == 1 && cache.weight() <= 200, "weight bound evicts down to the budget");
+        check(cache.size() == 1 && cache.weight() <= 600, "weight bound evicts down to the budget");
     }
 
     private static void clearResetsWeight() {
