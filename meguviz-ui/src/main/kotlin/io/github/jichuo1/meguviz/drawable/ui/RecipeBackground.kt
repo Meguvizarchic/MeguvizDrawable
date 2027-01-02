@@ -10,15 +10,12 @@ package io.github.jichuo1.meguviz.drawable.ui
 
 import android.graphics.drawable.Drawable
 import android.view.View
-import io.github.jichuo1.meguviz.drawable.android.RecipeDrawable
 import io.github.jichuo1.meguviz.drawable.android.ViewSlots
 import io.github.jichuo1.meguviz.drawable.binding.BindingScope
 import io.github.jichuo1.meguviz.drawable.binding.SlotBinding
 import io.github.jichuo1.meguviz.drawable.model.DrawingRecipe
 import io.github.jichuo1.meguviz.ui.EffectMask
 import io.github.jichuo1.meguviz.ui.PropertyBinding
-import io.github.jichuo1.meguviz.ui.PropertyOwnership
-import io.github.jichuo1.meguviz.ui.PropertySpec
 import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.ViewRef
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
@@ -39,7 +36,8 @@ public const val BACKGROUND_PROPERTY: String = "background"
  * - if business code replaces the background, the next write neither overwrites it nor pretends it
  *   still owns it: [isOwned] turns false until [reclaim] is called;
  * - releasing the View, rebinding it, or closing the session closes this object, which clears the
- *   background only if it is still the one installed here.
+ *   background only if it is still the one installed here and flips [isOwned] to false even if no
+ *   write had occurred yet.
  *
  * Registers [BACKGROUND_PROPERTY] (`"background"`) exclusively on the [UiSession] node, so conflicts
  * with another background owner (such as `LumenUiBridge`) fail fast; coexists cleanly with
@@ -65,84 +63,52 @@ public class RecipeBackground private constructor(
         writer: Writer,
     ) : this(binding, null, releaseSlot, writer)
 
-    /** The state shared with the property's write function. */
-    internal class Writer(private val slot: SlotBinding<Drawable>, private val view: View) {
-        var written: Boolean = false
-        var lost: Boolean = false
-        var reclaim: Boolean = false
-        /** Packed (densityDpi, floatToRawIntBits(density)) of the last successful write. */
-        private var writtenDensityKey: Long = 0L
-        private var pendingRecipe: DrawingRecipe? = null
-        private var pendingDensity: Float = 1f
-        private val drawableFactory = SlotBinding.Factory<Drawable> {
-            RecipeDrawable(pendingRecipe!!, pendingDensity)
-        }
+    /**
+     * The state shared with the property's write function. Preserves the 1.0.0 binary shell while
+     * delegating state tracking to [RecipeSlotWriter].
+     */
+    internal class Writer(slot: SlotBinding<Drawable>, view: View) {
+        internal val delegate: RecipeSlotWriter = RecipeSlotWriter(
+            slot = slot,
+            view = view,
+            slotTarget = null,
+            supported = true,
+        )
 
-        private fun currentDensityKey(): Long {
-            val metrics = view.resources.displayMetrics
-            return packRecipeDensityKey(metrics.densityDpi, metrics.density)
-        }
+        var written: Boolean
+            get() = delegate.written
+            set(value) {
+                delegate.written = value
+            }
 
-        /**
-         * Whether the property binding may skip an equal recipe. It must not once either the
-         * densityDpi or the float display density has changed: the skip happens before [write], so
-         * the revision check there would never run.
-         */
-        fun densityUnchanged(): Boolean =
-            written && writtenDensityKey == currentDensityKey()
+        var lost: Boolean
+            get() = delegate.lost
+            set(value) {
+                delegate.lost = value
+            }
+
+        var reclaim: Boolean
+            get() = delegate.reclaim
+            set(value) {
+                delegate.reclaim = value
+            }
 
         fun write(recipe: DrawingRecipe) {
-            val metrics = view.resources.displayMetrics
-            val density = metrics.density
-            // A density or densityDpi change produces a new revision, rebuilding the drawable.
-            val revision = packRecipeDensityKey(metrics.densityDpi, density)
-            if (reclaim) {
-                val created = RecipeDrawable(recipe, density)
-                val tookOver = slot.takeOver(created, recipe, revision)
-                reclaim = false
-                lost = !tookOver
-                if (tookOver) {
-                    written = true
-                    writtenDensityKey = revision
-                }
-            } else if (!written) {
-                val result = ensureWithReusableFactory(view.background, recipe, revision, density)
-                if (result == SlotBinding.Ensure.NOT_OWNED) {
-                    lost = true
-                } else {
-                    written = true
-                    writtenDensityKey = revision
-                }
-            } else {
-                val result = ensureWithReusableFactory(null, recipe, revision, density)
-                if (result == SlotBinding.Ensure.NOT_OWNED) {
-                    lost = true
-                } else {
-                    writtenDensityKey = revision
-                }
-            }
+            delegate.write(recipe)
         }
 
-        private fun ensureWithReusableFactory(
-            expected: Drawable?,
-            recipe: DrawingRecipe,
-            revision: Long,
-            density: Float,
-        ): SlotBinding.Ensure {
-            pendingRecipe = recipe
-            pendingDensity = density
-            return try {
-                slot.ensure(expected, recipe, revision, drawableFactory)
-            } finally {
-                pendingRecipe = null
-            }
-        }
-
-        fun owned(): Boolean = !lost && (!written || slot.isOwned)
+        fun owned(): Boolean = delegate.owned()
     }
 
-    /** Hands the recipe to MeguvizUI's scheduler; the write happens in a frame if the binding is still valid. */
-    public fun submit(recipe: DrawingRecipe): SubmitResult = binding.submit(recipe)
+    /**
+     * Hands the recipe to MeguvizUI's scheduler; the write happens in a frame if the binding is
+     * still valid. Fails fast with [IllegalArgumentException] if [recipe] declares non-zero optical
+     * insets, which `RecipeDrawable` does not support.
+     */
+    public fun submit(recipe: DrawingRecipe): SubmitResult {
+        requireSupportedRecipe(recipe)
+        return binding.submit(recipe)
+    }
 
     /** Forgets the last applied recipe so that the next [submit] writes even if equal. */
     public fun invalidate(): Unit = binding.invalidate()
@@ -152,8 +118,8 @@ public class RecipeBackground private constructor(
     public val skips: Long get() = binding.skips
 
     /**
-     * False once business code replaced the background after this object installed one. Further
-     * writes then leave the host's drawable alone.
+     * False once closed or once business code replaced the background after this object installed
+     * one. Further writes after a host replacement leave the host's drawable alone.
      */
     public val isOwned: Boolean get() = writer.owned()
 
@@ -162,7 +128,10 @@ public class RecipeBackground private constructor(
      * including the recipe that was last submitted while the host owned the background.
      */
     public fun reclaim() {
-        check(writer.written || writer.lost) { "nothing was installed yet" }
+        check(!writer.delegate.closed) { "Cannot reclaim RecipeBackground after it has been closed" }
+        check(writer.written || writer.lost) {
+            "Cannot reclaim RecipeBackground before any DrawingRecipe has been installed"
+        }
         // Invalidate first so a closed binding throws before mutating writer.reclaim; also ensures
         // resubmitting the last recipe submitted while the host owned the background is not skipped.
         binding.invalidate()
@@ -170,46 +139,8 @@ public class RecipeBackground private constructor(
     }
 
     override fun close() {
-        var failure: Throwable? = null
-        try {
-            binding.close()
-        } catch (error: Throwable) {
-            failure = error
-        }
-        try {
-            if (scope != null) scope.close() else releaseSlot?.invoke()
-        } catch (cleanup: Throwable) {
-            failure = combineRecipeFailure(failure, cleanup)
-        }
-        if (failure != null) throw failure
+        closeRecipeBinding(writer.delegate, binding, scope, releaseSlot)
     }
-}
-
-internal class SlotRelease(private var slot: SlotBinding<Drawable>?) : () -> Unit {
-    override fun invoke() {
-        val current = slot ?: return
-        slot = null
-        current.close()
-    }
-}
-
-internal val RECIPE_EQUIVALENT: (DrawingRecipe, DrawingRecipe) -> Boolean = { previous, next -> previous == next }
-
-internal fun packRecipeDensityKey(densityDpi: Int, density: Float): Long =
-    (densityDpi.toLong() shl 32) or (java.lang.Float.floatToRawIntBits(density).toLong() and 0xFFFFFFFFL)
-
-private fun isFatalRecipeError(error: Throwable): Boolean =
-    error is VirtualMachineError || error is ThreadDeath || error is LinkageError
-
-internal fun combineRecipeFailure(first: Throwable?, next: Throwable): Throwable {
-    if (first == null) return next
-    if (first === next) return first
-    if ((next is Error && first !is Error) || (isFatalRecipeError(next) && !isFatalRecipeError(first))) {
-        next.addSuppressed(first)
-        return next
-    }
-    first.addSuppressed(next)
-    return first
 }
 
 /**
@@ -227,38 +158,14 @@ public fun <V : View> UiSession.bindRecipeBackground(
     assertOwner()
     val view = ref.get()
     val slot = SlotBinding(ViewSlots.background(view, padding))
-    val releaseSlot = SlotRelease(slot)
-    var binding: PropertyBinding<V, DrawingRecipe>? = null
-    try {
-        val writer = RecipeBackground.Writer(slot, view)
-        val spec = PropertySpec<V, DrawingRecipe>(
-            id = propertyId,
-            effect = EffectMask.PAINT or EffectMask.LAYOUT,
-            ownership = PropertyOwnership.EXCLUSIVE,
-            coalescible = true,
-            equivalent = RECIPE_EQUIVALENT,
-            comparisonAllowed = { writer.densityUnchanged() },
-            resourceSensitive = true,
-            write = { _, recipe -> writer.write(recipe) },
-        )
-        val bound = bind(ref, spec)
-        binding = bound
-        // UiSession.bind already closes `binding` on node release/rebind; register only the detachable
-        // slot release so early RecipeBackground.close() leaves no strong reference to Writer or View.
-        onRelease(ref, releaseSlot)
-        return RecipeBackground(bound, releaseSlot, writer)
-    } catch (failure: Throwable) {
-        var primary = failure
-        try {
-            binding?.close()
-        } catch (cleanup: Throwable) {
-            primary = combineRecipeFailure(primary, cleanup)
-        }
-        try {
-            releaseSlot.invoke()
-        } catch (cleanup: Throwable) {
-            primary = combineRecipeFailure(primary, cleanup)
-        }
-        throw primary
+    val writer = RecipeBackground.Writer(slot, view)
+    return bindRecipeSlot(
+        ref = ref,
+        propertyId = propertyId,
+        effect = EffectMask.PAINT or EffectMask.LAYOUT,
+        slot = slot,
+        writer = writer.delegate,
+    ) { bound, releaseSlot ->
+        RecipeBackground(bound, releaseSlot, writer)
     }
 }

@@ -99,4 +99,30 @@ public final class ShapeProviderDescriptor {
     public Set<String> requiredCapabilities() { return requiredCapabilities; }
     /** Provider IDs to try, in order, when this provider is unsupported. */
     public List<String> fallbacks() { return fallbacks; }
+
+    @Override public boolean equals(Object other) {
+        if (this == other) return true;
+        if (!(other instanceof ShapeProviderDescriptor)) return false;
+        ShapeProviderDescriptor that = (ShapeProviderDescriptor) other;
+        return spiMajor == that.spiMajor
+                && schemaVersion == that.schemaVersion
+                && maxVertices == that.maxVertices
+                && id.equals(that.id)
+                && implementationVersion.equals(that.implementationVersion)
+                && dependencies.equals(that.dependencies)
+                && requiredCapabilities.equals(that.requiredCapabilities)
+                && fallbacks.equals(that.fallbacks);
+    }
+
+    @Override public int hashCode() {
+        int result = id.hashCode();
+        result = 31 * result + spiMajor;
+        result = 31 * result + schemaVersion;
+        result = 31 * result + implementationVersion.hashCode();
+        result = 31 * result + maxVertices;
+        result = 31 * result + dependencies.hashCode();
+        result = 31 * result + requiredCapabilities.hashCode();
+        result = 31 * result + fallbacks.hashCode();
+        return result;
+    }
 }

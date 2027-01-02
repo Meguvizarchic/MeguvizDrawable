@@ -72,29 +72,54 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         CLOSED
     }
 
-    private final Thread owner = Thread.currentThread();
+    private final Thread owner;
+    private final LumenPrismBridge.ThreadChecker threadChecker;
     private final BindingScope scope;
     private final SurfaceBackend backend;
     private final boolean ownsSession;
-    private final ScopeCloser scopeCloser;
+    private final LumenBridgeSupport.DetachableCloser scopeCloser;
     private final List<Registration> registrations = new ArrayList<Registration>();
     private boolean closed;
 
     /**
-     * @param ownsSession true if this bridge created the session and must close, pause and resume it;
-     *        false for a session shared with other code
+     * @param ownsSession true if this bridge owns {@code session} and must close, pause and resume
+     *        it (including closing {@code session} if construction validation fails); false for a
+     *        session shared with other code
      */
     public LumenSurfaceBridge(BindingScope scope, LumenSurfaceSession session, boolean ownsSession) {
-        this(scope, new SessionBackend(Objects.requireNonNull(session, "session")), ownsSession);
+        this(scope, wrapSession(session), ownsSession, LumenBridgeSupport.SURFACE_MAIN_THREAD);
     }
 
-    /** Package-private seam for pure-JVM contract tests. */
+    private static SurfaceBackend wrapSession(LumenSurfaceSession session) {
+        return new SessionBackend(Objects.requireNonNull(session, "session"));
+    }
+
+    /** Package-private seam for pure-JVM contract tests without Android Looper. */
     LumenSurfaceBridge(BindingScope scope, SurfaceBackend backend, boolean ownsSession) {
-        this.scope = Objects.requireNonNull(scope, "scope");
+        this(scope, backend, ownsSession, LumenBridgeSupport.NO_OP_THREAD_CHECKER);
+    }
+
+    /** Package-private seam for pure-JVM contract tests that also verify thread checking. */
+    LumenSurfaceBridge(BindingScope scope, SurfaceBackend backend, boolean ownsSession,
+            LumenPrismBridge.ThreadChecker threadChecker) {
         this.backend = Objects.requireNonNull(backend, "backend");
         this.ownsSession = ownsSession;
-        this.scopeCloser = new ScopeCloser(this);
-        scope.own(scopeCloser);
+        LumenBridgeSupport.DetachableCloser closer = new LumenBridgeSupport.DetachableCloser(this::close);
+        try {
+            Objects.requireNonNull(threadChecker, "threadChecker").check();
+            Objects.requireNonNull(scope, "scope");
+            scope.own(closer);
+        } catch (RuntimeException failure) {
+            closer.detach();
+            throw LumenBridgeSupport.rollback(ownsSession ? backend::close : null, failure);
+        } catch (Error failure) {
+            closer.detach();
+            throw LumenBridgeSupport.rollbackError(ownsSession ? backend::close : null, failure);
+        }
+        this.threadChecker = threadChecker;
+        this.owner = Thread.currentThread();
+        this.scope = scope;
+        this.scopeCloser = closer;
     }
 
     /** Binds {@code view}'s background under the {@value #BACKGROUND} key. */
@@ -176,57 +201,40 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         checkOwner();
         requireOpen();
         Objects.requireNonNull(options, "options");
-        if (backend.isClosed()) throw new IllegalStateException("Lumen session closed");
+        if (backend.isClosed()) {
+            throw new IllegalStateException("Cannot bind key \"" + key + "\": LumenSurfaceSession is closed");
+        }
         BindingScope.Claim claim = scope.claim(key);
         Registration registration = new Registration(this, claim, view, source, contentSource, options, enhancements);
         try {
             registration.bindNow();
         } catch (RuntimeException failure) {
-            throw rollback(registration, failure);
+            throw LumenBridgeSupport.rollback(registration::abandon, failure);
         } catch (Error failure) {
-            throw rollbackError(registration, failure);
+            throw LumenBridgeSupport.rollbackError(registration::abandon, failure);
         }
         registrations.add(registration);
         return registration;
-    }
-
-    private static RuntimeException rollback(Registration registration, RuntimeException primary) {
-        Throwable failure = primary;
-        try {
-            registration.abandon();
-        } catch (RuntimeException cleanup) {
-            failure = accumulate(failure, cleanup);
-        } catch (Error cleanup) {
-            failure = accumulate(failure, cleanup);
-        }
-        if (failure instanceof Error) throw (Error) failure;
-        return (RuntimeException) failure;
-    }
-
-    private static Error rollbackError(Registration registration, Error primary) {
-        Throwable failure = primary;
-        try {
-            registration.abandon();
-        } catch (RuntimeException cleanup) {
-            failure = accumulate(failure, cleanup);
-        } catch (Error cleanup) {
-            failure = accumulate(failure, cleanup);
-        }
-        return (Error) failure;
     }
 
     /** Pauses Lumen drawing for the whole session; only the session's owner may. */
     public void pause() {
         checkOwner();
         requireOpen();
-        if (!ownsSession) throw new IllegalStateException("a shared session is paused by its owner");
+        if (!ownsSession) {
+            throw new IllegalStateException(
+                    "Cannot pause a shared LumenSurfaceSession; pass ownsSession = true only when the bridge owns it");
+        }
         backend.pause();
     }
 
     public void resume() {
         checkOwner();
         requireOpen();
-        if (!ownsSession) throw new IllegalStateException("a shared session is resumed by its owner");
+        if (!ownsSession) {
+            throw new IllegalStateException(
+                    "Cannot resume a shared LumenSurfaceSession; pass ownsSession = true only when the bridge owns it");
+        }
         backend.resume();
     }
 
@@ -241,75 +249,23 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         if (closed) return;
         closed = true;
         scopeCloser.detach();
-        Throwable failure = null;
-        if (!registrations.isEmpty()) {
-            List<Registration> pending = new ArrayList<Registration>(registrations);
-            registrations.clear();
-            for (int i = pending.size() - 1; i >= 0; i--) {
-                try {
-                    pending.get(i).close();
-                } catch (RuntimeException error) {
-                    failure = accumulate(failure, error);
-                } catch (Error error) {
-                    failure = accumulate(failure, error);
-                }
-            }
-        }
-        if (ownsSession) {
-            try {
-                backend.close();
-            } catch (RuntimeException error) {
-                failure = accumulate(failure, error);
-            } catch (Error error) {
-                failure = accumulate(failure, error);
-            }
-        }
-        if (failure instanceof Error) throw (Error) failure;
-        if (failure != null) throw (RuntimeException) failure;
-    }
-
-    private static boolean isFatal(Throwable error) {
-        return error instanceof VirtualMachineError
-                || error instanceof ThreadDeath
-                || error instanceof LinkageError;
+        LumenBridgeSupport.closeBridge(registrations, Registration::close, ownsSession, backend::close);
     }
 
     static Throwable accumulate(Throwable first, Throwable next) {
-        if (first == null) return next;
-        if (next == first) return first;
-        if ((next instanceof Error && !(first instanceof Error))
-                || (isFatal(next) && !isFatal(first))) {
-            next.addSuppressed(first);
-            return next;
-        }
-        first.addSuppressed(next);
-        return first;
+        return LumenBridgeSupport.accumulate(first, next);
     }
 
     private void checkOwner() {
-        if (Thread.currentThread() != owner) throw new IllegalStateException("Wrong owner thread");
+        LumenBridgeSupport.checkOwnerThread(threadChecker, owner, "LumenSurfaceBridge");
     }
 
     private void requireOpen() {
-        if (closed) throw new IllegalStateException("bridge closed");
+        if (closed) throw new IllegalStateException("LumenSurfaceBridge is closed");
     }
 
     private void forget(Registration registration) {
         registrations.remove(registration);
-    }
-
-    private static final class ScopeCloser implements BindingScope.Releasable {
-        private LumenSurfaceBridge bridge;
-
-        ScopeCloser(LumenSurfaceBridge bridge) { this.bridge = bridge; }
-
-        void detach() { bridge = null; }
-
-        @Override public void release() {
-            LumenSurfaceBridge target = bridge;
-            bridge = null;
-            if (target != null) target.close();
-        }
     }
 
     interface BoundSurface {
@@ -390,6 +346,7 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         private final BindingScope.Claim claim;
         private View view;
         private View source;
+        // Reflection anchor verified by LumenSurfaceBridgeTest: must remain named `contentSource`.
         private LumenContentSource contentSource;
         private LumenSurfaceOptions desired;
         private LumenSurfaceOptions applied;
@@ -482,27 +439,7 @@ public final class LumenSurfaceBridge implements AutoCloseable {
         @Override public void close() {
             bridge.checkOwner();
             if (closed) return;
-            closed = true;
-            Throwable failure = null;
-            try {
-                releaseBinding();
-            } catch (RuntimeException error) {
-                failure = error;
-            } catch (Error error) {
-                failure = error;
-            }
-            try {
-                claim.close();
-            } catch (RuntimeException error) {
-                failure = accumulate(failure, error);
-            } catch (Error error) {
-                failure = accumulate(failure, error);
-            } finally {
-                clearTargets();
-                bridge.forget(this);
-            }
-            if (failure instanceof Error) throw (Error) failure;
-            if (failure != null) throw (RuntimeException) failure;
+            teardown(true);
         }
 
         private void bindNow() {
@@ -513,11 +450,9 @@ public final class LumenSurfaceBridge implements AutoCloseable {
             try {
                 bg = bridge.backend.backgroundOf(view);
             } catch (RuntimeException failure) {
-                next.close();
-                throw failure;
+                throw LumenBridgeSupport.rollback(next::close, failure);
             } catch (Error failure) {
-                next.close();
-                throw failure;
+                throw LumenBridgeSupport.rollbackError(next::close, failure);
             }
             binding = next;
             installed = bg;
@@ -527,26 +462,15 @@ public final class LumenSurfaceBridge implements AutoCloseable {
 
         /** Undoes a bind that failed half way, without going through the bridge's bookkeeping. */
         private void abandon() {
+            teardown(false);
+        }
+
+        private void teardown(boolean forgetFromBridge) {
             closed = true;
-            Throwable failure = null;
-            try {
-                releaseBinding();
-            } catch (RuntimeException error) {
-                failure = error;
-            } catch (Error error) {
-                failure = error;
-            }
-            try {
-                claim.close();
-            } catch (RuntimeException error) {
-                failure = accumulate(failure, error);
-            } catch (Error error) {
-                failure = accumulate(failure, error);
-            } finally {
+            LumenBridgeSupport.closeRegistration(this::releaseBinding, claim, () -> {
                 clearTargets();
-            }
-            if (failure instanceof Error) throw (Error) failure;
-            if (failure != null) throw (RuntimeException) failure;
+                if (forgetFromBridge) bridge.forget(this);
+            });
         }
 
         private void clearTargets() {

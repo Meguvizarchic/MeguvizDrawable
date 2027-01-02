@@ -104,6 +104,85 @@ public final class RecipeRipplesTest {
         assertEquals(128 / 255f, RecipeRipples.resolveOutlineAlpha(half, 255), 1e-6f);
         assertEquals(1f, RecipeRipples.resolveOutlineAlpha(stateful, 255), 0f);
         assertEquals(128 / 255f, RecipeRipples.resolveOutlineAlpha(stateful, 128), 1e-6f);
+
+        // Transparent STATEFUL_SOLID (all entries and fallback alpha == 0) must not cast an opaque shadow.
+        StateColorList transparentStates = new StateColorList(
+                java.util.Arrays.asList(new StateSpec(0x010100a7), new StateSpec(-0x010100a7)),
+                new int[] { 0x00FF0000, 0x0000FF00 });
+        DrawingRecipe transparentStateful = DrawingRecipe.of(
+                ShapeSpec.rectangle(), FillSpec.statefulSolid(transparentStates, 0x000000FF));
+        assertEquals(0f, RecipeRipples.resolveOutlineAlpha(transparentStateful, 255), 0f);
+
+        // Translucent STATEFUL_SOLID reports its maximum entry/fallback alpha scaled by drawableAlpha.
+        StateColorList translucentStates = new StateColorList(
+                java.util.Arrays.asList(new StateSpec(0x010100a7), new StateSpec(-0x010100a7)),
+                new int[] { 0x40FF0000, 0x8000FF00 });
+        DrawingRecipe translucentStateful = DrawingRecipe.of(
+                ShapeSpec.rectangle(), FillSpec.statefulSolid(translucentStates, 0x000000FF));
+        assertEquals(128 / 255f, RecipeRipples.resolveOutlineAlpha(translucentStateful, 255), 1e-6f);
+        assertEquals(((128 * 128 + 127) / 255) / 255f,
+                RecipeRipples.resolveOutlineAlpha(translucentStateful, 128), 1e-6f);
+
+        // Transparent state entries with opaque fallback still use fallback alpha.
+        DrawingRecipe opaqueFallback = DrawingRecipe.of(
+                ShapeSpec.rectangle(), FillSpec.statefulSolid(transparentStates, 0xFF000000));
+        assertEquals(1f, RecipeRipples.resolveOutlineAlpha(opaqueFallback, 255), 0f);
+    }
+
+    @Test public void maskRecipeCacheReusesEqualShapesAndHandlesCollisionsSafely() {
+        ShapeSpec first = ShapeSpec.roundRect(Length.dp(12f), Length.dp(8f), Length.dp(4f), Length.dp(0f));
+        ShapeSpec equal = ShapeSpec.roundRect(Length.dp(12f), Length.dp(8f), Length.dp(4f), Length.dp(0f));
+        DrawingRecipe cached1 = RecipeRipples.maskRecipe(first);
+        DrawingRecipe cached2 = RecipeRipples.maskRecipe(equal);
+        org.junit.Assert.assertSame("equal shapes reuse cached mask recipe", cached1, cached2);
+
+        // Populate more than 32 distinct shapes to exercise direct-mapped slot replacement safely.
+        for (int i = 1; i <= 48; i++) {
+            ShapeSpec distinct = ShapeSpec.roundRect(Length.dp(i));
+            DrawingRecipe mask = RecipeRipples.maskRecipe(distinct);
+            assertEquals(distinct, mask.shape());
+            assertEquals(0xFFFFFFFF, mask.fill().color());
+        }
+        try {
+            RecipeRipples.maskRecipe(null);
+            fail("null shape must fail");
+        } catch (NullPointerException expected) {
+            assertEquals("shape", expected.getMessage());
+        }
+    }
+
+    @Test public void asymmetricRadiiAndApi30OutlineIsolationContract() throws Exception {
+        ShapeSpec asymmetric = ShapeSpec.roundRect(
+                Length.dp(20f), Length.dp(10f), Length.dp(4f), Length.px(0f));
+        float[] out = new float[8];
+        org.junit.Assert.assertTrue(RecipeRipples.resolveAsymmetricRadii(asymmetric, 2f, 100f, 60f, out));
+        assertEquals(40f, out[0], 1e-5f);
+        assertEquals(40f, out[1], 1e-5f);
+        assertEquals(20f, out[2], 1e-5f);
+        assertEquals(20f, out[3], 1e-5f);
+        assertEquals(8f, out[4], 1e-5f);
+        assertEquals(8f, out[5], 1e-5f);
+        assertEquals(0f, out[6], 1e-5f);
+        assertEquals(0f, out[7], 1e-5f);
+
+        // Overflowing DP component clamps cleanly instead of producing Infinity/NaN.
+        ShapeSpec overflowing = ShapeSpec.roundRect(
+                Length.dp(Float.MAX_VALUE), Length.dp(4f), Length.dp(0f), Length.dp(0f));
+        org.junit.Assert.assertTrue(RecipeRipples.resolveAsymmetricRadii(overflowing, 2f, 100f, 40f, out));
+        for (int i = 0; i < 8; i++) {
+            org.junit.Assert.assertTrue("finite radius at " + i, !Float.isNaN(out[i]) && !Float.isInfinite(out[i]));
+        }
+
+        // Invalid shape or metrics return false cleanly.
+        org.junit.Assert.assertFalse(RecipeRipples.resolveAsymmetricRadii(ShapeSpec.rectangle(), 2f, 100f, 40f, out));
+        org.junit.Assert.assertFalse(RecipeRipples.resolveAsymmetricRadii(asymmetric, 0f, 100f, 40f, out));
+        org.junit.Assert.assertFalse(RecipeRipples.resolveAsymmetricRadii(asymmetric, 2f, 0f, 40f, out));
+
+        // Verify API 30 Outline.setPath call is isolated in nested RecipeRipples$Api30 class.
+        java.lang.reflect.Method setPath = RecipeRipples.Api30.class.getDeclaredMethod(
+                "setPath", android.graphics.Outline.class, android.graphics.Path.class);
+        assertEquals(boolean.class, setPath.getReturnType());
+        org.junit.Assert.assertTrue(java.lang.reflect.Modifier.isStatic(setPath.getModifiers()));
     }
 
     @Test public void argumentValidationRejectsNullAndInvalidDensityBeforeFrameworkCalls() {

@@ -173,7 +173,9 @@ public final class ShapeProviderRegistry {
         @Override public float xAt(int index) { return coordinates[checked(index) * 2]; }
         @Override public float yAt(int index) { return coordinates[checked(index) * 2 + 1]; }
         private int checked(int index) {
-            if (index < 0 || index >= vertexCount()) throw new IndexOutOfBoundsException();
+            if (index < 0 || index >= vertexCount()) {
+                throw new IndexOutOfBoundsException("vertex index " + index + " out of range [0, " + vertexCount() + ")");
+            }
             return index;
         }
     }

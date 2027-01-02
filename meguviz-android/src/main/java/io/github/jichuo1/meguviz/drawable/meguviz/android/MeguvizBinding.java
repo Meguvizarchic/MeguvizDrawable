@@ -50,9 +50,11 @@ import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
  * resource/theme epoch share one {@link BindingLease} and {@link WorkToken} (rotating only when an
  * epoch advances), {@link #project()} reuses the immutable {@link BindingEnvironment}, and
  * {@link #post} reuses an ABA-free two-slot pool of work wrappers. Use the 2-argument
- * {@link #create(LifecycleScope, ResourceState)} when committing only on the owner thread, or the
- * 5-argument {@link #create(LifecycleScope, ResourceState, BoundedMailbox, RegistrySource, long)}
- * for background preparation posted through a {@link BoundedMailbox}.</p>
+ * {@link #create(LifecycleScope, ResourceState)} when committing only on the owner thread, the
+ * 3-argument {@link #create(LifecycleScope, ResourceState, BoundedMailbox)} when posting through a
+ * {@link BoundedMailbox} without a custom provider registry, or the 5-argument
+ * {@link #create(LifecycleScope, ResourceState, BoundedMailbox, RegistrySource, long)} when also
+ * supplying a {@link RegistrySource} and {@code ownerEpoch}.</p>
  *
  * <p><b>Lifecycle.</b> The bridge cannot observe lifecycle transitions, so {@link #sync()} aligns the
  * drawable scope with the lifecycle on demand: it is called by {@link #begin} and the commit paths
@@ -176,6 +178,11 @@ public final class MeguvizBinding implements AutoCloseable {
         this.registry = registry;
         this.dispatcher = lifecycle.dispatcher();
         dispatcher.checkOwner();
+        if (mailbox != null) {
+            // BoundedMailbox 1.2.0 exposes no public scope()/dispatcher() getter; probing newSlot()
+            // is side-effect-free and verifies the mailbox shares this owner thread and is open.
+            mailbox.newSlot();
+        }
         allDependencies = resources.dependencies(ResourceState.ALL);
         dependencyStamps = new EpochDomain.Stamp[allDependencies.length];
         scope = new BindingScope(ownerEpoch);
@@ -200,6 +207,19 @@ public final class MeguvizBinding implements AutoCloseable {
      */
     public static MeguvizBinding create(LifecycleScope lifecycle, ResourceState resources) {
         return create(lifecycle, resources, null, NO_REGISTRY, 0L);
+    }
+
+    /**
+     * Convenience factory for a host that posts background updates through {@code mailbox} and
+     * registers no shape providers: equivalent to
+     * {@code create(lifecycle, resources, mailbox, NO_REGISTRY, 0L)}.
+     *
+     * @param mailbox optional; required only for {@link #post}. It must belong to {@code lifecycle}
+     *        and be driven by the application's single frame scheduler.
+     */
+    public static MeguvizBinding create(LifecycleScope lifecycle, ResourceState resources,
+            BoundedMailbox mailbox) {
+        return create(lifecycle, resources, mailbox, NO_REGISTRY, 0L);
     }
 
     /**
@@ -228,10 +248,14 @@ public final class MeguvizBinding implements AutoCloseable {
      * immutable {@link BindingEnvironment} instance instead of allocating a new one; a caller that
      * keeps the old instance still holds a valid snapshot, and {@link BindingScope} compares by
      * value. This keeps the per-request path (begin/commit/sync) free of the array, stamp and
-     * environment allocations the uncached projection would make.
+     * environment allocations the uncached projection would make.</p>
      */
     public BindingEnvironment project() {
         dispatcher.checkOwner();
+        return projectEnvironment(currentResourceRevision());
+    }
+
+    private long currentResourceRevision() {
         EpochDomain[] domains = allDependencies;
         EpochDomain.Stamp[] stamps = dependencyStamps;
         long resourceRevision = 0;
@@ -244,8 +268,15 @@ public final class MeguvizBinding implements AutoCloseable {
             }
             resourceRevision += stamp.epoch();
         }
-        resourceRevision &= Long.MAX_VALUE;
+        return resourceRevision & Long.MAX_VALUE;
+    }
+
+    private BindingEnvironment projectEnvironment(long resourceRevision) {
         long registryRevision = registry.revision();
+        if (registryRevision < 0L) {
+            throw new IllegalArgumentException(
+                    "registry.revision() must be non-negative, got " + registryRevision);
+        }
         BindingEnvironment cached = projectedEnvironment;
         if (cached != null && resourceRevision == projectedResourceRevision
                 && registryRevision == projectedRegistryRevision) {
@@ -283,13 +314,16 @@ public final class MeguvizBinding implements AutoCloseable {
             close();
             return true;
         }
-        BindingEnvironment environment;
+        long resourceRevision;
         try {
-            environment = project();
+            resourceRevision = currentResourceRevision();
         } catch (IllegalStateException resourcesClosed) {
+            // Only closed resource/theme EpochDomains close the binding; a host IllegalStateException
+            // thrown by registry.revision() must propagate without tearing down the binding.
             close();
             return true;
         }
+        BindingEnvironment environment = projectEnvironment(resourceRevision);
         if (lifecycle.isActive()) {
             if (scope.state() == BindingScope.State.SUSPENDED) return scope.resume(environment);
             return scope.updateEnvironment(environment);
@@ -307,16 +341,34 @@ public final class MeguvizBinding implements AutoCloseable {
         requireOpen();
         if (key == null) throw new NullPointerException("key");
         if (key.isEmpty() || key.length() > MAX_KEY_LENGTH) {
-            throw new IllegalArgumentException("key length must be in [1,64]");
+            throw new IllegalArgumentException(
+                    "key length must be in [1," + MAX_KEY_LENGTH + "], got " + key.length());
         }
         if (scope.state() != BindingScope.State.BOUND) {
-            throw new IllegalStateException("requests require a bound scope: " + scope.state());
+            throw new IllegalStateException(
+                    "begin(\"" + key + "\") requires a bound scope, but scope state is " + scope.state());
         }
         // Acquire the mailbox slot and current-epoch token before advancing the drawable scope so a
-        // closed/over-budget mailbox never supersedes an in-flight request in scope.
-        BoundedMailbox.Slot slot = mailbox == null ? null : slotFor(key);
+        // closed/over-budget mailbox never supersedes an in-flight request in scope, and commit a
+        // newly allocated slot to `slots` only after scope.begin(key) succeeds.
+        BoundedMailbox.Slot slot = null;
+        boolean newlyAllocatedSlot = false;
+        if (mailbox != null) {
+            slot = slots.get(key);
+            if (slot == null) {
+                if (slots.size() >= MAX_SLOTS) {
+                    throw new IllegalStateException(
+                            "mailbox slot budget exceeded for key \"" + key + "\" (max " + MAX_SLOTS + " keys)");
+                }
+                slot = mailbox.newSlot();
+                newlyAllocatedSlot = true;
+            }
+        }
         WorkToken token = currentToken();
         RequestStamp stamp = scope.begin(key);
+        if (newlyAllocatedSlot) {
+            slots.put(key, slot);
+        }
         return new Request(this, stamp, token, slot);
     }
 
@@ -513,28 +565,29 @@ public final class MeguvizBinding implements AutoCloseable {
             case NOT_BOUND: return UpdateResult.INACTIVE;
             case REJECTED: return UpdateResult.REJECTED;
             case CLOSED: return UpdateResult.CLOSED;
-            default: throw new IllegalStateException("stamp from a foreign scope");
+            default:
+                throw new IllegalStateException(
+                        "Request stamp for key \"" + request.stamp.key() + "\" belongs to a foreign BindingScope");
         }
     }
 
     private void claim(Request request) {
         Objects.requireNonNull(request, "request");
-        if (request.owner != this) throw new IllegalArgumentException("request belongs to another binding");
-        if (!Request.USED.compareAndSet(request, 0, 1)) throw new IllegalStateException("request already used");
+        if (request.owner != this) {
+            throw new IllegalArgumentException(
+                    "Request for key \"" + request.stamp.key() + "\" belongs to another MeguvizBinding");
+        }
+        if (!Request.USED.compareAndSet(request, 0, 1)) {
+            throw new IllegalStateException(
+                    "Request for key \"" + request.stamp.key() + "\" was already used");
+        }
     }
 
-    private BoundedMailbox.Slot slotFor(String key) {
-        BoundedMailbox.Slot slot = slots.get(key);
-        if (slot == null) {
-            if (slots.size() >= MAX_SLOTS) throw new IllegalStateException("mailbox slot budget exceeded");
-            slot = mailbox.newSlot();
-            slots.put(key, slot);
-        }
-        return slot;
-    }
+    /** Package-private for tests verifying that a failed begin() does not leak a mailbox slot entry. */
+    int slotCountForTest() { return slots.size(); }
 
     private void requireOpen() {
-        if (closed) throw new IllegalStateException("binding closed");
+        if (closed) throw new IllegalStateException("MeguvizBinding is closed");
     }
 
     private static Posting rejectedPosting(BoundedMailbox.Admission admission) {

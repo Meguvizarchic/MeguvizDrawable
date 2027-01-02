@@ -652,6 +652,18 @@ public final class StateMatcher {
             return distinctCount;
         }
 
+        /**
+         * Estimated object header, {@code short[]} array header, and multiplicative hash array
+         * bytes for a compiled table, excluding the {@code 2 * table.length} payload itself.
+         * Package-private: used by {@link StateMatcherCache} for entry weight accounting.
+         */
+        long tableOverheadBytes() {
+            long bytes = 64L + 16L; // PreparedMatcher shell (64-bit CompressedOops) + short[] header
+            if (hashKeys != null) bytes += 16L + 4L * hashKeys.length;
+            if (hashMasks != null) bytes += 16L + 2L * hashMasks.length;
+            return bytes;
+        }
+
         private static int bitOf(int[] ids, int count, int id) {
             for (int i = 0; i < count; i++) {
                 if (ids[i] == id) {

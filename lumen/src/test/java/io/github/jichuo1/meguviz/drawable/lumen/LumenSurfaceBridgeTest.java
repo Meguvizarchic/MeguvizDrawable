@@ -269,6 +269,90 @@ public final class LumenSurfaceBridgeTest {
         bridge.close();
     }
 
+    @Test public void constructorEnforcesMainThreadAndClosesOwnedSessionOnFailure() throws Exception {
+        final Thread main = Thread.currentThread();
+        LumenPrismBridge.ThreadChecker mainOnly = new LumenPrismBridge.ThreadChecker() {
+            @Override public void check() {
+                if (Thread.currentThread() != main) {
+                    throw new IllegalStateException("LumenSurfaceBridge requires the main thread");
+                }
+            }
+        };
+
+        // 1. Off-thread construction fails and closes owned session when ownsSession == true.
+        final BindingScope scope = boundScope();
+        final FakeSurfaceBackend ownedBackend = new FakeSurfaceBackend();
+        final FakeSurfaceBackend sharedBackend = new FakeSurfaceBackend();
+        final AtomicReference<Throwable> ownedFailure = new AtomicReference<Throwable>();
+        final AtomicReference<Throwable> sharedFailure = new AtomicReference<Throwable>();
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    new LumenSurfaceBridge(scope, ownedBackend, true, mainOnly);
+                } catch (Throwable t) {
+                    ownedFailure.set(t);
+                }
+                try {
+                    new LumenSurfaceBridge(scope, sharedBackend, false, mainOnly);
+                } catch (Throwable t) {
+                    sharedFailure.set(t);
+                }
+            }
+        });
+        worker.start();
+        worker.join();
+        assertTrue(ownedFailure.get() instanceof IllegalStateException);
+        assertEquals("owned session must close when constructor thread check fails", 1, ownedBackend.closeCalls);
+        assertTrue(sharedFailure.get() instanceof IllegalStateException);
+        assertEquals("shared session must not close when constructor thread check fails", 0, sharedBackend.closeCalls);
+
+        // 2. Closed scope during construction closes owned session; shared session stays open.
+        BindingScope closedScope = boundScope();
+        closedScope.close();
+        FakeSurfaceBackend ownedClosedScope = new FakeSurfaceBackend();
+        try {
+            new LumenSurfaceBridge(closedScope, ownedClosedScope, true, mainOnly);
+            fail("closed scope must reject construction");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+        assertEquals(1, ownedClosedScope.closeCalls);
+
+        FakeSurfaceBackend sharedClosedScope = new FakeSurfaceBackend();
+        try {
+            new LumenSurfaceBridge(closedScope, sharedClosedScope, false, mainOnly);
+            fail("closed scope must reject construction");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+        assertEquals(0, sharedClosedScope.closeCalls);
+
+        // 3. Fatal Error thrown by owned session close during rollback promotes over construction RuntimeException.
+        FakeSurfaceBackend fatalCloseBackend = new FakeSurfaceBackend();
+        final LinkageError fatal = new LinkageError("close-fatal");
+        fatalCloseBackend.failClose = fatal;
+        try {
+            new LumenSurfaceBridge(closedScope, fatalCloseBackend, true, mainOnly);
+            fail("fatal rollback Error must be promoted");
+        } catch (LinkageError caught) {
+            assertSame(fatal, caught);
+            assertEquals(1, caught.getSuppressed().length);
+            assertTrue(caught.getSuppressed()[0] instanceof IllegalStateException);
+        }
+        assertEquals(1, fatalCloseBackend.closeCalls);
+
+        // 4. Null scope closes owned session on construction failure.
+        FakeSurfaceBackend nullScopeOwned = new FakeSurfaceBackend();
+        try {
+            new LumenSurfaceBridge(null, nullScopeOwned, true, mainOnly);
+            fail("null scope must fail");
+        } catch (NullPointerException expected) {
+            assertEquals("scope", expected.getMessage());
+        }
+        assertEquals(1, nullScopeOwned.closeCalls);
+        scope.close();
+    }
+
     private static final class FakeSurfaceBackend implements LumenSurfaceBridge.SurfaceBackend {
         boolean closed;
         boolean attached = true;
@@ -277,6 +361,7 @@ public final class LumenSurfaceBridgeTest {
         int bindSourceCalls;
         int closeCalls;
         Throwable failBind;
+        Throwable failClose;
         Object currentBackground = new Object();
         LumenContentSource lastSource;
         LumenSurfaceOptions lastOptions;
@@ -286,7 +371,12 @@ public final class LumenSurfaceBridgeTest {
         @Override public boolean isClosed() { return closed; }
         @Override public void pause() { }
         @Override public void resume() { }
-        @Override public void close() { closed = true; closeCalls++; }
+        @Override public void close() {
+            closed = true;
+            closeCalls++;
+            if (failClose instanceof RuntimeException) throw (RuntimeException) failClose;
+            if (failClose instanceof Error) throw (Error) failClose;
+        }
 
         @Override public LumenSurfaceBridge.BoundSurface bindView(View view, LumenSurfaceOptions options, View source,
                 LumenSurfaceEnhancements enhancements) {

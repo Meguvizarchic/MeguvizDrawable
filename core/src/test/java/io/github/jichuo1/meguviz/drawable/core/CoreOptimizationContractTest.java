@@ -41,7 +41,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -76,6 +75,10 @@ public final class CoreOptimizationContractTest {
         modelSpecsAndConvenienceFactories();
         stateMatcherAllModesAndBitBoundaries();
         spiNullIdAndThrowingFactory();
+        stateMatcherCacheZeroAllocHitTrimAndClear();
+        flightCacheFatalErrorsTerminalOwnerAndDrainShrink();
+        bindingScopeSlotEarlyCloseReleasesKey();
+        shapeSpecFourArgAndSpiEqualityAndDiagnostics();
         return checks;
     }
 
@@ -748,6 +751,457 @@ public final class CoreOptimizationContractTest {
         }, Arrays.asList(new ShapeRequest()));
         check(failures.size() == 1 && failures.get(0).contains("factory boom"),
                 "conformance reports throwing factory instead of propagating: " + failures);
+    }
+
+    private static void stateMatcherCacheZeroAllocHitTrimAndClear() throws Exception {
+        StateMatcherCache cache = new StateMatcherCache(1L << 20);
+        int pressed = 0x01010000;
+        int focused = 0x01010001;
+        int checked = 0x01010002;
+        StateColorList a = new StateColorList(
+                Arrays.asList(new StateSpec(pressed), new StateSpec(-pressed)),
+                new int[] { 0xFF111111, 0xFF222222 });
+        StateColorList aDiffColors = new StateColorList(
+                Arrays.asList(new StateSpec(pressed), new StateSpec(-pressed)),
+                new int[] { 0xFF333333, 0xFF444444 });
+        StateColorList b = new StateColorList(
+                Arrays.asList(new StateSpec(focused), new StateSpec(-focused)),
+                new int[] { 0xFF111111, 0xFF222222 });
+        StateColorList c = new StateColorList(
+                Arrays.asList(new StateSpec(checked), new StateSpec(-checked)),
+                new int[] { 0xFF111111, 0xFF222222 });
+
+        StateMatcher.PreparedMatcher mA = cache.acquire(a);
+        check(mA != null && mA == cache.acquire(aDiffColors),
+                "StateMatcherCache hit returns identical matcher for equal specs with distinct colors");
+
+        // Verify reusable probeKey clears outbound reference after hit/miss.
+        Field probeKeyField = StateMatcherCache.class.getDeclaredField("probeKey");
+        probeKeyField.setAccessible(true);
+        Object probeKey = probeKeyField.get(cache);
+        Field probeRulesField = probeKey.getClass().getDeclaredField("probeRules");
+        Field probeLengthField = probeKey.getClass().getDeclaredField("length");
+        probeRulesField.setAccessible(true);
+        probeLengthField.setAccessible(true);
+        check(probeRulesField.get(probeKey) == null && probeLengthField.getInt(probeKey) == 0,
+                "StateMatcherCache clears reusable probeKey after acquire");
+
+        // Verify 0 B/op on warm cache hit via public com.sun.management.ThreadMXBean when available.
+        Object threadBean = java.lang.management.ManagementFactory.getThreadMXBean();
+        java.lang.reflect.Method allocMethod = null;
+        try {
+            Class<?> sunBean = Class.forName("com.sun.management.ThreadMXBean");
+            if (sunBean.isInstance(threadBean)) {
+                allocMethod = sunBean.getMethod("getThreadAllocatedBytes", long.class);
+            }
+        } catch (Throwable ignored) {
+            allocMethod = null;
+        }
+        if (allocMethod != null) {
+            Object[] invokeArgs = new Object[] { Long.valueOf(Thread.currentThread().getId()) };
+            for (int i = 0; i < 4000; i++) {
+                if (cache.acquire(aDiffColors) != mA) throw new AssertionError("unexpected miss");
+            }
+            // Measure reflective invoke overhead (boxed Long return) once after warmup.
+            long baseline = Long.MAX_VALUE;
+            for (int round = 0; round < 5; round++) {
+                long t0 = ((Long) allocMethod.invoke(threadBean, invokeArgs)).longValue();
+                long t1 = ((Long) allocMethod.invoke(threadBean, invokeArgs)).longValue();
+                long d = t1 - t0;
+                if (d < baseline) baseline = d;
+            }
+            long minDelta = Long.MAX_VALUE;
+            for (int round = 0; round < 5; round++) {
+                long before = ((Long) allocMethod.invoke(threadBean, invokeArgs)).longValue();
+                for (int i = 0; i < 1000; i++) {
+                    if (cache.acquire(aDiffColors) != mA) throw new AssertionError("unexpected miss");
+                }
+                long after = ((Long) allocMethod.invoke(threadBean, invokeArgs)).longValue();
+                long delta = (after - before) - baseline;
+                if (delta < minDelta) minDelta = delta;
+                if (minDelta <= 0L) break;
+            }
+            check(minDelta == 0L, "StateMatcherCache warm hit must allocate 0 B/op, observed minDelta=" + minDelta
+                    + " (baseline=" + baseline + ")");
+        }
+
+        // Verify retainedBytes increases with more conditions per StateSpec for the same distinct IDs.
+        StateMatcherCache wSmall = new StateMatcherCache(1L << 20);
+        StateMatcherCache wLarge = new StateMatcherCache(1L << 20);
+        wSmall.acquire(new StateColorList(
+                Arrays.asList(new StateSpec(pressed), new StateSpec(-pressed)),
+                new int[] { 1, 2 }));
+        wLarge.acquire(new StateColorList(
+                Arrays.asList(
+                        new StateSpec(pressed, pressed, pressed, pressed),
+                        new StateSpec(-pressed, -pressed, -pressed, -pressed)),
+                new int[] { 1, 2 }));
+        check(wLarge.weight() > wSmall.weight(),
+                "StateMatcherCache retainedBytes accounts for StateSpec.conditions int[] length");
+
+        // Verify trimToWeight(long) LRU order, return value, negative guard, and map rebuild on 0/clear.
+        expect(IllegalArgumentException.class, () -> cache.trimToWeight(-1L));
+        long oneCost = cache.weight();
+        StateMatcher.PreparedMatcher mB = cache.acquire(b);
+        StateMatcher.PreparedMatcher mC = cache.acquire(c);
+        check(cache.size() == 3 && cache.weight() == oneCost * 3L, "three equal-shaped entries cached");
+        // Touch a so LRU order is b (oldest), c, a (newest).
+        check(cache.acquire(a) == mA, "touching a makes it MRU");
+        check(cache.trimToWeight(cache.weight()) == 0L && cache.size() == 3,
+                "trimToWeight at current weight is a no-op");
+        long evicted = cache.trimToWeight(oneCost * 2L);
+        check(evicted == oneCost && cache.size() == 2 && cache.weight() == oneCost * 2L,
+                "trimToWeight evicts single LRU entry and returns exact weight");
+        // a and c survive; b was evicted so re-acquiring b builds a fresh PreparedMatcher.
+        check(cache.acquire(a) == mA && cache.acquire(c) == mC && cache.acquire(b) != mB,
+                "LRU entry b was evicted while MRU entries a and c survived");
+
+        Field mapField = StateMatcherCache.class.getDeclaredField("cache");
+        mapField.setAccessible(true);
+        Object mapBeforeTrimZero = mapField.get(cache);
+        long totalBefore = cache.weight();
+        long reclaimedAll = cache.trimToWeight(0L);
+        Object mapAfterTrimZero = mapField.get(cache);
+        check(reclaimedAll == totalBefore && cache.size() == 0 && cache.weight() == 0L
+                && mapAfterTrimZero != mapBeforeTrimZero,
+                "trimToWeight(0) clears all entries and rebuilds compact LinkedHashMap");
+
+        cache.acquire(a);
+        Object mapBeforeClear = mapField.get(cache);
+        cache.clear();
+        Object mapAfterClear = mapField.get(cache);
+        check(cache.size() == 0 && cache.weight() == 0L && mapAfterClear != mapBeforeClear,
+                "clear() drops all entries and rebuilds compact LinkedHashMap");
+    }
+
+    private static void flightCacheFatalErrorsTerminalOwnerAndDrainShrink() throws Exception {
+        Field ownerField = Ticket.class.getDeclaredField("owner");
+        Field subField = Ticket.class.getDeclaredField("subscriber");
+        Field flightField = Ticket.class.getDeclaredField("flight");
+        Field scratchField = FlightCache.class.getDeclaredField("drainScratch");
+        Field accessField = FlightCache.class.getDeclaredField("drainAccess");
+        ownerField.setAccessible(true);
+        subField.setAccessible(true);
+        flightField.setAccessible(true);
+        scratchField.setAccessible(true);
+        accessField.setAccessible(true);
+
+        // 1. Producer fatal Error: run() rethrows exact fatal Error, drops all ticket refs, no subscriber delivery.
+        {
+            ManualExecutor workers = new ManualExecutor();
+            ManualPoster owner = new ManualPoster();
+            FlightCache<String, String> cache = FlightCache.<String, String>builder(workers, owner).build();
+            QuietSubscriber s1 = new QuietSubscriber();
+            QuietSubscriber s2 = new QuietSubscriber();
+            final LinkageError fatal = new LinkageError("producer-fatal");
+            Ticket<String> t1 = cache.request("k", (k, c) -> { throw fatal; }, s1);
+            Ticket<String> t2 = cache.request("k", (k, c) -> "unused", s2);
+            try {
+                workers.runAll();
+                throw new AssertionError("expected fatal LinkageError from run()");
+            } catch (LinkageError caught) {
+                check(caught == fatal, "FlightCache.run rethrows exact fatal Error from producer");
+            }
+            owner.drain();
+            check(s1.events.isEmpty() && s2.events.isEmpty()
+                    && cache.stats().flights == 0 && cache.stats().failures == 1
+                    && ownerField.get(t1) == null && subField.get(t1) == null && flightField.get(t1) == null
+                    && ownerField.get(t2) == null && subField.get(t2) == null && flightField.get(t2) == null,
+                    "fatal producer Error releases all joined tickets including owner=null without delivering");
+            cache.close();
+        }
+
+        // 2. OwnerPoster.post() fatal Error: deliverAll() rethrows fatal Error and releases remaining chain.
+        {
+            ManualExecutor workers = new ManualExecutor();
+            final LinkageError posterFatal = new LinkageError("poster-fatal");
+            FlightCache.OwnerPoster fatalPoster = task -> { throw posterFatal; };
+            FlightCache<String, String> cache = FlightCache.<String, String>builder(workers, fatalPoster).build();
+            Ticket<String> t1 = cache.request("k", (k, c) -> "val", new QuietSubscriber());
+            Ticket<String> t2 = cache.request("k", (k, c) -> "val", new QuietSubscriber());
+            try {
+                workers.runAll();
+                throw new AssertionError("expected fatal LinkageError from deliverAll()");
+            } catch (LinkageError caught) {
+                check(caught == posterFatal, "FlightCache.deliverAll rethrows fatal Error from OwnerPoster.post");
+            }
+            check(ownerField.get(t1) == null && subField.get(t1) == null && flightField.get(t1) == null
+                    && ownerField.get(t2) == null && subField.get(t2) == null && flightField.get(t2) == null,
+                    "deliverAll fatal Error releases both failing and remaining tickets in chain");
+            cache.close();
+        }
+
+        // 3. EvictionListener fatal Error: notifyEvicted() rethrows fatal Error while swallowing non-fatal.
+        {
+            ManualExecutor workers = new ManualExecutor();
+            ManualPoster owner = new ManualPoster();
+            final AtomicReference<Throwable> toThrow = new AtomicReference<Throwable>();
+            FlightCache<String, String> cache = FlightCache.<String, String>builder(workers, owner)
+                    .maxEntries(1)
+                    .evictionListener((k, v, r) -> {
+                        Throwable t = toThrow.get();
+                        if (t instanceof Error) throw (Error) t;
+                        if (t instanceof RuntimeException) throw (RuntimeException) t;
+                    })
+                    .build();
+            cache.computeNow("k1", (k, c) -> "v1");
+            toThrow.set(new AssertionError("non-fatal-eviction"));
+            cache.computeNow("k2", (k, c) -> "v2");
+            check(cache.stats().listenerFailures == 1,
+                    "non-fatal AssertionError in eviction listener is isolated and counted");
+            final LinkageError evictFatal = new LinkageError("evict-fatal");
+            toThrow.set(evictFatal);
+            try {
+                cache.computeNow("k3", (k, c) -> "v3");
+                throw new AssertionError("expected fatal LinkageError from notifyEvicted");
+            } catch (LinkageError caught) {
+                check(caught == evictFatal, "FlightCache.notifyEvicted rethrows fatal Error");
+            }
+            toThrow.set(null);
+            cache.close();
+        }
+
+        // 4. Terminal Ticket.owner == null across every terminal state (including refused cancel contract).
+        {
+            ManualExecutor workers = new ManualExecutor();
+            ManualPoster poster = new ManualPoster();
+            FlightCache<String, String> cache = FlightCache.<String, String>builder(workers, poster)
+                    .maxFlights(2).build();
+            Ticket<String> started = cache.request("a", (k, c) -> "va", new QuietSubscriber());
+            Ticket<String> joined = cache.request("a", (k, c) -> "va", new QuietSubscriber());
+            Ticket<String> cancelled = cache.request("b", (k, c) -> "vb", new QuietSubscriber());
+            Ticket<String> rejectedCap = cache.request("c", (k, c) -> "vc", new QuietSubscriber());
+            check(ownerField.get(started) == cache && ownerField.get(joined) == cache,
+                    "in-flight tickets reference owning cache");
+            check(cancelled.cancel() && ownerField.get(cancelled) == null && !cancelled.cancel(),
+                    "cancelled ticket clears owner=null immediately");
+            check(rejectedCap.status() == Status.REJECTED_CAPACITY && ownerField.get(rejectedCap) == null,
+                    "rejected ticket has owner=null");
+            workers.runAll();
+            poster.drain();
+            Ticket<String> ready = cache.request("a", (k, c) -> "va", new QuietSubscriber());
+            check(ownerField.get(started) == null && !started.cancel()
+                    && ownerField.get(joined) == null && !joined.cancel()
+                    && ready.status() == Status.READY && ownerField.get(ready) == null,
+                    "completed STARTED/JOINED and READY tickets all have owner=null");
+
+            // Refused poster delivery: owner==null AND first cancel() still returns true, second returns false.
+            ManualExecutor w3 = new ManualExecutor();
+            FlightCache<String, String> c3 = FlightCache.<String, String>builder(w3, task -> false).build();
+            Ticket<String> refused = c3.request("r", (k, c) -> "vr", new QuietSubscriber());
+            w3.runAll();
+            check(ownerField.get(refused) == null && refused.cancel() && !refused.cancel(),
+                    "refused delivery clears owner=null while preserving first-cancel==true contract");
+
+            // Closed cache clears queued ticket owner=null and cancel returns false.
+            Ticket<String> closedQueued = cache.request("queued", (k, c) -> "vq", new QuietSubscriber());
+            cache.close();
+            Ticket<String> rejectedClosed = cache.request("queued2", (k, c) -> "vq2", new QuietSubscriber());
+            check(ownerField.get(closedQueued) == null && !closedQueued.cancel()
+                    && rejectedClosed.status() == Status.REJECTED_CLOSED && ownerField.get(rejectedClosed) == null,
+                    "closed cache clears queued ticket owner=null and rejected closed ticket has owner=null");
+            c3.close();
+        }
+
+        // 5. High-water drainScratch / drainAccess growth, hysteresis shrink, trimToWeight(0), and close().
+        {
+            ManualExecutor workers = new ManualExecutor();
+            ManualPoster owner = new ManualPoster();
+            FlightCache<String, String> cache = FlightCache.<String, String>builder(workers, owner)
+                    .maxEntries(128).build();
+            for (int i = 0; i < 40; i++) {
+                final String key = "k" + i;
+                cache.computeNow(key, (k, c) -> "v" + k);
+            }
+            // Touch all 40 entries to grow drainScratch/drainAccess beyond initial cap (16).
+            for (int i = 0; i < 40; i++) {
+                cache.peek("k" + i);
+            }
+            cache.computeNow("trigger-grow", (k, c) -> "vg");
+            int grownScratch = ((Object[]) scratchField.get(cache)).length;
+            int grownAccess = ((long[]) accessField.get(cache)).length;
+            check(grownScratch >= 40 && grownAccess == grownScratch,
+                    "burst touches grow drainScratch/drainAccess above initial 16 (got " + grownScratch + ")");
+
+            // Sustained low-utilization drains shrink buffers step-by-step back down to 16.
+            for (int round = 0; round < 32; round++) {
+                cache.peek("k0");
+                cache.computeNow("low-" + round, (k, c) -> "vl");
+            }
+            int shrunkScratch = ((Object[]) scratchField.get(cache)).length;
+            int shrunkAccess = ((long[]) accessField.get(cache)).length;
+            check(shrunkScratch == 16 && shrunkAccess == 16,
+                    "sustained low-utilization drains hysteresis-shrink buffers back to 16 (got " + shrunkScratch + ")");
+
+            // Re-grow and verify trimToWeight(0) resets buffers to 16 EVEN when >16 touches are pending.
+            for (int i = 0; i < 40; i++) {
+                cache.peek("k" + i);
+            }
+            cache.trimToWeight(0L);
+            check(((Object[]) scratchField.get(cache)).length == 16
+                    && ((long[]) accessField.get(cache)).length == 16
+                    && cache.stats().entries == 0,
+                    "trimToWeight(0) resets drainScratch/drainAccess to 16 even with >16 pending touches");
+
+            // Re-populate, grow again, and verify close() resets buffers to 16.
+            for (int i = 0; i < 40; i++) {
+                final String key = "c" + i;
+                cache.computeNow(key, (k, c) -> "vc" + k);
+            }
+            for (int i = 0; i < 40; i++) {
+                cache.peek("c" + i);
+            }
+            cache.computeNow("trigger-close-grow", (k, c) -> "vcg");
+            check(((Object[]) scratchField.get(cache)).length >= 40, "buffers grew before close");
+            cache.close();
+            check(((Object[]) scratchField.get(cache)).length == 16
+                    && ((long[]) accessField.get(cache)).length == 16,
+                    "close() resets drainScratch/drainAccess to 16");
+        }
+    }
+
+    private static void bindingScopeSlotEarlyCloseReleasesKey() throws Exception {
+        BindingScope scope = new BindingScope(1);
+        scope.bind(new BindingEnvironment(1, 0));
+        final String[] holder = { null };
+        SlotBinding.Slot<String> hostSlot = new SlotBinding.Slot<String>() {
+            @Override public String get() { return holder[0]; }
+            @Override public void set(String value) { holder[0] = value; }
+        };
+
+        SlotBinding<String> first = scope.slot("bg", hostSlot, v -> {});
+        expect(IllegalArgumentException.class, () -> scope.slot("bg", hostSlot, v -> {}));
+        expect(IllegalArgumentException.class, () -> scope.claim("bg"));
+
+        // Early close releases the key immediately so both slot() and claim() can reuse it.
+        first.close();
+        BindingScope.Claim claim = scope.claim("bg");
+        claim.close();
+        SlotBinding<String> second = scope.slot("bg", hostSlot, v -> {});
+        second.close();
+
+        // Repeated >32 slot create/close cycles never hit MAX_SLOTS=32 and leave resource list empty.
+        for (int i = 0; i < 40; i++) {
+            SlotBinding<String> cycle = scope.slot("slot-" + i, hostSlot, v -> {});
+            cycle.close();
+        }
+        Field headField = BindingScope.class.getDeclaredField("resourceHead");
+        Field tailField = BindingScope.class.getDeclaredField("resourceTail");
+        headField.setAccessible(true);
+        tailField.setAccessible(true);
+        check(headField.get(scope) == null && tailField.get(scope) == null,
+                "early-closed slots unlink from BindingScope resource list and return claimed keys");
+
+        // Early close still returns the claimed key even if slot.set(null) or releaser throws.
+        final boolean[] throwOnClear = { false };
+        SlotBinding.Slot<String> failingSlot = new SlotBinding.Slot<String>() {
+            private String current;
+            @Override public String get() { return current; }
+            @Override public void set(String value) {
+                if (value == null && throwOnClear[0]) {
+                    throw new IllegalStateException("clear-boom");
+                }
+                current = value;
+            }
+        };
+        SlotBinding<String> throwing = scope.slot("faulty", failingSlot, v -> {});
+        throwing.install(null, "v1");
+        throwOnClear[0] = true;
+        expect(IllegalStateException.class, throwing::close);
+        SlotBinding<String> reclaimed = scope.slot("faulty", hostSlot, v -> {});
+        reclaimed.close();
+        scope.close();
+    }
+
+    private static void shapeSpecFourArgAndSpiEqualityAndDiagnostics() {
+        // ShapeSpec.roundRect(4-arg): equal corners collapse to uniform; distinct corners match 8-arg.
+        Length r12 = Length.dp(12f);
+        Length r4 = Length.dp(4f);
+        Length r8 = Length.px(8f);
+        Length r0 = Length.px(0f);
+        ShapeSpec uniform4 = ShapeSpec.roundRect(r12, r12, r12, r12);
+        ShapeSpec uniform1 = ShapeSpec.roundRect(r12);
+        check(uniform4.uniformRadius() != null && uniform4.equals(uniform1)
+                && uniform4.hashCode() == uniform1.hashCode(),
+                "4-arg roundRect with equal corners collapses to uniform fast path");
+
+        ShapeSpec asym4 = ShapeSpec.roundRect(r12, r4, r8, r0);
+        ShapeSpec asym8 = ShapeSpec.roundRect(r12, r12, r4, r4, r8, r8, r0, r0);
+        check(asym4.uniformRadius() == null && asym4.equals(asym8)
+                && asym4.hashCode() == asym8.hashCode()
+                && asym4.radiusAt(0).equals(r12) && asym4.radiusAt(1).equals(r12)
+                && asym4.radiusAt(2).equals(r4) && asym4.radiusAt(3).equals(r4)
+                && asym4.radiusAt(4).equals(r8) && asym4.radiusAt(5).equals(r8)
+                && asym4.radiusAt(6).equals(r0) && asym4.radiusAt(7).equals(r0),
+                "4-arg roundRect with distinct corners matches 8-arg layout and hashCode");
+
+        expect(NullPointerException.class, () -> ShapeSpec.roundRect(null, r4, r8, r0));
+        expect(NullPointerException.class, () -> ShapeSpec.roundRect(r12, null, r8, r0));
+        expect(NullPointerException.class, () -> ShapeSpec.roundRect(r12, r4, null, r0));
+        expect(NullPointerException.class, () -> ShapeSpec.roundRect(r12, r4, r8, null));
+        expect(IllegalArgumentException.class, () -> ShapeSpec.roundRect(Length.dp(-1f), r4, r8, r0));
+        expect(IllegalArgumentException.class, () -> ShapeSpec.roundRect(r12, Length.px(-0.5f), r8, r0));
+
+        // ShapeRequest: -0.0f normalization + equals/hashCode + descriptive non-finite error.
+        ShapeRequest negZero = new ShapeRequest(-0.0f, 1.5f, -0.0f);
+        ShapeRequest posZero = new ShapeRequest(0.0f, 1.5f, 0.0f);
+        ShapeRequest otherReq = new ShapeRequest(0.0f, 2.5f, 0.0f);
+        check(Float.floatToRawIntBits(negZero.parameterAt(0)) == 0
+                && Float.floatToRawIntBits(negZero.parameterAt(2)) == 0
+                && negZero.equals(posZero) && negZero.hashCode() == posZero.hashCode()
+                && !negZero.equals(otherReq) && !negZero.equals(new ShapeRequest(0.0f)),
+                "ShapeRequest normalizes -0.0f and implements structural equals/hashCode");
+        try {
+            new ShapeRequest(1f, Float.NaN);
+            throw new AssertionError("expected IllegalArgumentException for NaN parameter");
+        } catch (IllegalArgumentException expected) {
+            check(expected.getMessage() != null && expected.getMessage().contains("1"),
+                    "ShapeRequest non-finite error identifies parameter index");
+        }
+
+        // ShapeProviderDescriptor: structural equals/hashCode across all fields.
+        ShapeProviderDescriptor d1 = new ShapeProviderDescriptor(
+                "acme.shape.cut", 1, 1, "1.2.3", 16,
+                Collections.singletonList("acme.dep.base"),
+                Collections.singleton("acme.cap.clip"),
+                Collections.singletonList("acme.shape.fallback"));
+        ShapeProviderDescriptor d2 = new ShapeProviderDescriptor(
+                "acme.shape.cut", 1, 1, "1.2.3", 16,
+                Collections.singletonList("acme.dep.base"),
+                Collections.singleton("acme.cap.clip"),
+                Collections.singletonList("acme.shape.fallback"));
+        ShapeProviderDescriptor dDiff = new ShapeProviderDescriptor(
+                "acme.shape.cut", 1, 1, "1.2.4", 16,
+                Collections.singletonList("acme.dep.base"),
+                Collections.singleton("acme.cap.clip"),
+                Collections.singletonList("acme.shape.fallback"));
+        check(d1.equals(d2) && d1.hashCode() == d2.hashCode() && !d1.equals(dDiff),
+                "ShapeProviderDescriptor implements structural equals and hashCode");
+
+        // ShapeProviderRegistry Plan bounds error has non-empty descriptive message.
+        ShapeProviderDescriptor triDesc = new ShapeProviderDescriptor(
+                "acme.shape.tri", 1, 1, "1.0", 8, Collections.<String>emptyList());
+        ShapeProviderRegistry reg = new ShapeProviderRegistry.Builder(2, 8)
+                .register(triDesc, () -> (req, out) -> {
+                    out.vertex(0f, 0f);
+                    out.vertex(1f, 0f);
+                    out.vertex(0f, 1f);
+                }).snapshot(1);
+        io.github.jichuo1.meguviz.drawable.spi.ShapePlanView plan = reg.prepare("acme.shape.tri", new ShapeRequest());
+        try {
+            plan.xAt(3);
+            throw new AssertionError("expected IndexOutOfBoundsException");
+        } catch (IndexOutOfBoundsException expected) {
+            check(expected.getMessage() != null && !expected.getMessage().isEmpty(),
+                    "ShapePlanView out-of-range xAt() throws descriptive IndexOutOfBoundsException");
+        }
+        try {
+            plan.yAt(-1);
+            throw new AssertionError("expected IndexOutOfBoundsException");
+        } catch (IndexOutOfBoundsException expected) {
+            check(expected.getMessage() != null && !expected.getMessage().isEmpty(),
+                    "ShapePlanView out-of-range yAt() throws descriptive IndexOutOfBoundsException");
+        }
     }
 
     private static void expect(Class<? extends Throwable> expected, Runnable action) {

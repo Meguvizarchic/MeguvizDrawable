@@ -217,6 +217,28 @@ public final class LumenPrismBridgeTest {
         bridge.close();
     }
 
+    @Test public void constructorFailureClosesOwnedSessionOnly() throws Exception {
+        BindingScope closedScope = boundScope();
+        closedScope.close();
+        FakePrismBackend owned = new FakePrismBackend();
+        try {
+            LumenPrismBridge.attachForTest(closedScope, owned, true, mainThreadChecker());
+            fail("closed scope must fail");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+        assertEquals("owned session must close on construction failure", 1, owned.closeSessionCalls);
+
+        FakePrismBackend shared = new FakePrismBackend();
+        try {
+            LumenPrismBridge.attachForTest(closedScope, shared, false, mainThreadChecker());
+            fail("closed scope must fail");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+        assertEquals("shared session must stay open on construction failure", 0, shared.closeSessionCalls);
+    }
+
     private static final class FakePrismBackend implements LumenPrismBridge.PrismBackend {
         boolean sessionClosed;
         boolean swapBackgroundOnUpdate;

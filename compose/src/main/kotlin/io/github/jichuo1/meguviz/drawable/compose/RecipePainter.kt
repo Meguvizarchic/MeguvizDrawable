@@ -84,7 +84,7 @@ public class RecipePainter(
     }
 
     init {
-        if (stateful) drawable.setState(state.stateSet)
+        if (stateful) drawable.setState(state.sharedStateSet())
         drawable.callback = callback
     }
 
@@ -98,7 +98,7 @@ public class RecipePainter(
             if (field != value) {
                 field = value
                 if (stateful) {
-                    val changed = drawingDuring { drawable.setState(value.stateSet) }
+                    val changed = drawingDuring { drawable.setState(value.sharedStateSet()) }
                     if (changed) redrawTick++
                 }
             }
@@ -209,9 +209,17 @@ public class RecipePainter(
 private fun checkRadiiFinite(recipe: DrawingRecipe, density: Float): Boolean {
     val shape = recipe.shape()
     if (shape.kind() != io.github.jichuo1.meguviz.drawable.model.ShapeSpec.Kind.ROUND_RECT) return true
+    // RecipeDrawable already verified density is finite and > 0, and Length.dp rejects non-finite or
+    // negative values, so value * density cannot overflow when density <= 1f.
+    if (density <= 1f) return true
+    // Stay on ShapeSpec.radii() from core 1.0.0 (uniformRadius/radiusAt were added after 1.0.0) so
+    // -Pmeguviz.againstPublished=true remains compatible with meguviz-drawable-android:1.0.0.
     val radii = shape.radii()
+    var previous: Length? = null
     for (i in radii.indices) {
         val len = radii[i]
+        if (len === previous) continue
+        previous = len
         if (len.unit() == Length.Unit.DP && !(len.value() * density).isFinite()) return false
     }
     return true
